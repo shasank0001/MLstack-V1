@@ -1,0 +1,318 @@
+import { Store } from './store.js';
+import { comparisonFacts, metricPoints } from './core.js';
+import { computeMutableDiffStats, gitRefExists } from './worktree.js';
+import type { MetricPoint, Run, Study } from './types.js';
+
+export type AggregationPoint = 'final' | 'best' | 'mean';
+
+export interface StatisticalComparison {
+  compatibility: 'comparable' | 'not_directly_comparable' | 'insufficient_information';
+  reasons: string[];
+  metric: string;
+  direction: 'maximize' | 'minimize';
+  protocol_epoch: number;
+  aggregation_point: AggregationPoint;
+  paired: boolean;
+  n_baseline: number;
+  n_candidate: number;
+  n: number;
+  rng_seed: number;
+  baseline_values: { run_id: string; seed: number | null; value: number }[];
+  candidate_values: { run_id: string; seed: number | null; value: number }[];
+  baseline_mean: number | null;
+  candidate_mean: number | null;
+  delta: number | null;
+  bootstrap_ci: { lower: number; upper: number; level: number; resamples: number } | null;
+  ci_omitted_reason: string | null;
+  tie_breaker_diff: {
+    run_id: string;
+    parent_run_id: string | null;
+    lines_added: number;
+    lines_removed: number;
+    files_changed: number;
+    mutable_paths_only: boolean;
+  } | null;
+}
+
+/** Deterministic Mulberry32 PRNG for reproducible bootstrap CIs. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function aggregateMetric(points: MetricPoint[], metric: string, direction: 'maximize' | 'minimize', point: AggregationPoint): number | null {
+  const series = points.filter(p => p.name === metric).sort((a, b) => a.step - b.step);
+  if (series.length === 0) return null;
+  if (point === 'final') return series.at(-1)!.value;
+  if (point === 'mean') return series.reduce((sum, p) => sum + p.value, 0) / series.length;
+  return series.reduce((best, p) => (direction === 'maximize' ? Math.max(best, p.value) : Math.min(best, p.value)), series[0]!.value);
+}
+
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+function bootstrapDeltaCI(
+  baseline: number[],
+  candidate: number[],
+  paired: boolean,
+  rngSeed: number,
+  resamples = 2000,
+): { lower: number; upper: number; level: number; resamples: number } {
+  const rand = mulberry32(rngSeed);
+  const deltas: number[] = [];
+  for (let b = 0; b < resamples; b++) {
+    if (paired) {
+      let sum = 0;
+      for (let i = 0; i < baseline.length; i++) {
+        const idx = Math.floor(rand() * baseline.length);
+        sum += candidate[idx]! - baseline[idx]!;
+      }
+      deltas.push(sum / baseline.length);
+    } else {
+      let sumA = 0;
+      for (let i = 0; i < baseline.length; i++) sumA += baseline[Math.floor(rand() * baseline.length)]!;
+      let sumB = 0;
+      for (let i = 0; i < candidate.length; i++) sumB += candidate[Math.floor(rand() * candidate.length)]!;
+      deltas.push(sumB / candidate.length - sumA / baseline.length);
+    }
+  }
+  deltas.sort((a, b) => a - b);
+  const lower = deltas[Math.floor(0.025 * resamples)]!;
+  const upper = deltas[Math.min(resamples - 1, Math.floor(0.975 * resamples))]!;
+  return { lower, upper, level: 0.95, resamples };
+}
+
+export function runMutableDiffVsParent(store: Store, run: Run): {
+  run_id: string;
+  parent_run_id: string | null;
+  lines_added: number;
+  lines_removed: number;
+  files_changed: number;
+  mutable_paths_only: boolean;
+} | null {
+  const study: Study = store.study(run.study_id);
+  const mutablePaths = study.config?.mutable_paths ?? null;
+  if (run.worktree_branch && gitRefExists(store.root, run.worktree_branch)) {
+    let parentRef: string | null = study.base_ref ?? null;
+    if (run.parent_run_id) {
+      try {
+        const parent = store.run(run.parent_run_id);
+        if (parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+          parentRef = parent.worktree_branch;
+        }
+      } catch { /* Fall back to study base_ref. */ }
+    }
+    if (parentRef && gitRefExists(store.root, parentRef)) {
+      const stats = computeMutableDiffStats(store.root, parentRef, run.worktree_branch, mutablePaths);
+      if (stats) {
+        return {
+          run_id: run.id,
+          parent_run_id: run.parent_run_id ?? null,
+          ...stats,
+          mutable_paths_only: !!(mutablePaths && mutablePaths.length > 0),
+        };
+      }
+    }
+  }
+  if (run.diff_stats) {
+    return {
+      run_id: run.id,
+      parent_run_id: run.parent_run_id ?? null,
+      lines_added: run.diff_stats.lines_added,
+      lines_removed: run.diff_stats.lines_removed,
+      files_changed: run.diff_stats.files_changed,
+      mutable_paths_only: !!(mutablePaths && mutablePaths.length > 0),
+    };
+  }
+  return null;
+}
+
+/**
+ * Deterministic group/pair comparison for `mlctl compare`:
+ * - Refuses cross-epoch comparisons (throws an Error).
+ * - Reports mutable-only lines_added/lines_removed vs parent_run_id as tie-breaker.
+ * - Reports n, paired/unpaired, fixed rng_seed, declared aggregation_point.
+ * - Omits bootstrap CI when n < 5.
+ */
+export function compareRunsStatistical(
+  store: Store,
+  baselineIds: string[],
+  candidateIds: string[],
+  options: { aggregation?: AggregationPoint; rngSeed?: number } = {},
+): StatisticalComparison {
+  if (!baselineIds.length || !candidateIds.length) {
+    throw new Error('Both baseline and candidate run IDs are required');
+  }
+  const baselineRuns = baselineIds.map(id => store.run(id));
+  const candidateRuns = candidateIds.map(id => store.run(id));
+  const allRuns = [...baselineRuns, ...candidateRuns];
+
+  // Hard refusal on cross-epoch comparisons.
+  const epochs = [...new Set(allRuns.map(r => r.protocol_epoch ?? 1))];
+  if (epochs.length > 1) {
+    throw new Error(`Refusing cross-epoch comparison: runs span protocol_epoch values [${epochs.join(', ')}]`);
+  }
+  const protocolEpoch = epochs[0]!;
+
+  const aggregation: AggregationPoint = options.aggregation ?? 'final';
+  const rngSeed = options.rngSeed ?? 20261210;
+  const first = baselineRuns[0]!;
+  const reasons: string[] = [];
+  let mismatch = false;
+  let missing = false;
+
+  // Validate protocol/metric consistency across all runs.
+  for (const run of allRuns.slice(1)) {
+    const facts = comparisonFacts(store, first.id, run.id);
+    if (facts.compatibility === 'not_directly_comparable') {
+      mismatch = true;
+      reasons.push(...facts.reasons);
+    } else if (facts.compatibility === 'insufficient_information') {
+      missing = true;
+      reasons.push(...facts.reasons);
+    }
+  }
+
+  const extract = (runs: Run[]) => runs.map(run => {
+    const pts = run.ingestion === 'complete' ? metricPoints(store, run) : [];
+    const value = aggregateMetric(pts, run.spec.metric, run.spec.direction, aggregation);
+    if (value === null) { missing = true; reasons.push(`Primary metric unavailable for ${run.id}`); }
+    if (run.status !== 'completed') { missing = true; reasons.push(`${run.id} status is ${run.status}`); }
+    return { run_id: run.id, seed: run.spec.seed ?? null, value };
+  });
+
+  const rawBase = extract(baselineRuns);
+  const rawCand = extract(candidateRuns);
+  const validBase = rawBase.filter((x): x is { run_id: string; seed: number | null; value: number } => x.value !== null);
+  const validCand = rawCand.filter((x): x is { run_id: string; seed: number | null; value: number } => x.value !== null);
+
+  // Detect whether groups are paired by identical seed sets.
+  let paired = false;
+  let baseOrdered = validBase;
+  let candOrdered = validCand;
+  if (validBase.length === validCand.length && validBase.length > 0 &&
+      validBase.every(x => x.seed !== null) && validCand.every(x => x.seed !== null)) {
+    const baseSeeds = validBase.map(x => x.seed!).sort((a, b) => a - b);
+    const candSeeds = validCand.map(x => x.seed!).sort((a, b) => a - b);
+    if (baseSeeds.every((s, i) => s === candSeeds[i]) && new Set(baseSeeds).size === baseSeeds.length) {
+      paired = true;
+      baseOrdered = [...validBase].sort((a, b) => a.seed! - b.seed!);
+      candOrdered = [...validCand].sort((a, b) => a.seed! - b.seed!);
+    }
+  }
+
+  const nBaseline = baseOrdered.length;
+  const nCandidate = candOrdered.length;
+  const n = Math.min(nBaseline, nCandidate);
+  const compatibility = mismatch ? 'not_directly_comparable' : missing ? 'insufficient_information' : 'comparable';
+
+  const baselineMean = nBaseline > 0 ? mean(baseOrdered.map(x => x.value)) : null;
+  const candidateMean = nCandidate > 0 ? mean(candOrdered.map(x => x.value)) : null;
+  const delta = baselineMean !== null && candidateMean !== null && compatibility !== 'not_directly_comparable'
+    ? candidateMean - baselineMean
+    : null;
+
+  let bootstrapCi: StatisticalComparison['bootstrap_ci'] = null;
+  let ciOmittedReason: string | null = null;
+  if (compatibility === 'not_directly_comparable') {
+    ciOmittedReason = 'runs are not directly comparable';
+  } else if (n < 5) {
+    ciOmittedReason = `omitted when n < 5 (observed n=${n})`;
+  } else {
+    bootstrapCi = bootstrapDeltaCI(
+      baseOrdered.map(x => x.value),
+      candOrdered.map(x => x.value),
+      paired,
+      rngSeed,
+    );
+  }
+
+  const tieBreakerTarget = candidateRuns.length === 1 ? candidateRuns[0]! : null;
+  const tieBreakerDiff = tieBreakerTarget ? runMutableDiffVsParent(store, tieBreakerTarget) : null;
+
+  return {
+    compatibility,
+    reasons: [...new Set(reasons)],
+    metric: first.spec.metric,
+    direction: first.spec.direction,
+    protocol_epoch: protocolEpoch,
+    aggregation_point: aggregation,
+    paired,
+    n_baseline: nBaseline,
+    n_candidate: nCandidate,
+    n,
+    rng_seed: rngSeed,
+    baseline_values: baseOrdered,
+    candidate_values: candOrdered,
+    baseline_mean: baselineMean,
+    candidate_mean: candidateMean,
+    delta,
+    bootstrap_ci: bootstrapCi,
+    ci_omitted_reason: ciOmittedReason,
+    tie_breaker_diff: tieBreakerDiff,
+  };
+}
+
+export interface RunTreeNode {
+  id: string;
+  name: string;
+  study_id: string;
+  parent_run_id: string | null;
+  status: Run['status'];
+  protocol_epoch: number;
+  metric: string;
+  final_value: number | null;
+  delta_vs_parent: number | null;
+  worktree_branch: string | null;
+  diff_stats: Run['diff_stats'];
+  children: RunTreeNode[];
+}
+
+export function buildRunTree(store: Store, studyId?: string): RunTreeNode[] {
+  const runs = store.list<Run>('runs').filter(r => !studyId || r.study_id === studyId);
+  const valueMap = new Map<string, number | null>();
+  for (const run of runs) {
+    let val: number | null = null;
+    if (run.ingestion === 'complete') {
+      try {
+        const pts = metricPoints(store, run);
+        val = aggregateMetric(pts, run.spec.metric, run.spec.direction, 'final');
+      } catch { val = null; }
+    }
+    valueMap.set(run.id, val);
+  }
+
+  const nodeMap = new Map<string, RunTreeNode>();
+  for (const run of runs) {
+    const val = valueMap.get(run.id) ?? null;
+    const parentVal = run.parent_run_id ? (valueMap.get(run.parent_run_id) ?? null) : null;
+    nodeMap.set(run.id, {
+      id: run.id,
+      name: run.spec.name,
+      study_id: run.study_id,
+      parent_run_id: run.parent_run_id ?? null,
+      status: run.status,
+      protocol_epoch: run.protocol_epoch ?? 1,
+      metric: run.spec.metric,
+      final_value: val,
+      delta_vs_parent: val !== null && parentVal !== null ? val - parentVal : null,
+      worktree_branch: run.worktree_branch ?? null,
+      diff_stats: run.diff_stats ?? null,
+      children: [],
+    });
+  }
+
+  const roots: RunTreeNode[] = [];
+  for (const node of nodeMap.values()) {
+    if (node.parent_run_id && nodeMap.has(node.parent_run_id)) {
+      nodeMap.get(node.parent_run_id)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}

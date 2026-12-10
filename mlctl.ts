@@ -1,0 +1,357 @@
+#!/usr/bin/env node
+/**
+ * mlctl — Agent-agnostic MLStack execution control plane CLI.
+ * Zero LLM / Pi dependencies; read-only commands read `.mlstack/ledger.db` directly in WAL mode.
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { Store } from './src/store.js';
+import { approve, createStudy, metricPoints, propose, readLiveMetrics, runDirectory } from './src/core.js';
+import {
+  adoptBaselineRun,
+  approveAutonomousStudy,
+  approveStudyUnlock,
+  createAutonomousStudy,
+  prepareAutonomousRun,
+  proposeStudyUnlock,
+  rejectStudyUnlock,
+  studyBudgetUsage,
+} from './src/study.js';
+import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
+import { launch, requestCancellation, stopManagedRun } from './src/supervisor.js';
+import { readTail } from './src/evidence.js';
+import type { Job, Run, Study } from './src/types.js';
+
+function help(): string {
+  return `mlctl — MLStack execution control plane CLI (zero LLM/Pi dependencies)
+
+Global flags:
+  --json                 Compact single-line JSON output (default: formatted JSON)
+  --project <dir>        Project root directory (default: cwd)
+
+Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
+  mlctl status [--study <id>]
+  mlctl study create --title <t> --hypothesis <h> [--mode interactive|autonomous] [--config <json>] [--root-run <id>]
+  mlctl study list
+  mlctl study show <study_id>
+  mlctl study approve <study_id>
+  mlctl study adopt-baseline <study_id> --run <run_id>
+  mlctl study propose-unlock <study_id> --patch <file> --reason <text> [--by <author>]
+  mlctl study approve-unlock <study_id>
+  mlctl study reject-unlock <study_id> [--reason <text>]
+  mlctl run propose --study <study_id> --spec <file>
+  mlctl run approve <run_id>
+  mlctl run launch <run_id>
+  mlctl run show <run_id>
+  mlctl runs [--study <study_id>] [--status <status>] [--limit <n>]
+  mlctl tree [--study <study_id>]
+  mlctl diff <run_id>
+  mlctl compare <baseline_id> <candidate_id> [--aggregation final|best|mean] [--seed <int>]
+  mlctl compare --baseline <id1,id2,...> --candidate <id3,id4,...> [--aggregation final|best|mean] [--seed <int>]
+  mlctl logs <run_id> [--tail <bytes>]
+  mlctl cancel <run_id> [--orphan]
+  mlctl events [--limit <n>] [--since <seq>] [--aggregate <id>] [--type <type>]
+`;
+}
+
+function required(value: string | undefined, label: string): string {
+  if (!value || !value.trim()) throw new Error(`Missing required argument: ${label}`);
+  return value;
+}
+
+export async function runMlctl(argv: string[]): Promise<{ code: number; output: unknown }> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+      project: { type: 'string' },
+      study: { type: 'string' },
+      title: { type: 'string' },
+      hypothesis: { type: 'string' },
+      mode: { type: 'string' },
+      config: { type: 'string' },
+      'root-run': { type: 'string' },
+      run: { type: 'string' },
+      patch: { type: 'string' },
+      reason: { type: 'string' },
+      by: { type: 'string' },
+      spec: { type: 'string' },
+      status: { type: 'string' },
+      limit: { type: 'string' },
+      since: { type: 'string' },
+      aggregate: { type: 'string' },
+      type: { type: 'string' },
+      tail: { type: 'string' },
+      baseline: { type: 'string' },
+      candidate: { type: 'string' },
+      aggregation: { type: 'string' },
+      seed: { type: 'string' },
+      orphan: { type: 'boolean', default: false },
+    },
+  });
+
+  const [cmd, sub, arg3] = positionals;
+  if (values.help || !cmd || cmd === 'help') {
+    return { code: 0, output: { help: help() } };
+  }
+
+  const root = resolve(values.project ?? process.cwd());
+  const isReadOnlyCommand =
+    cmd === 'status' ||
+    cmd === 'runs' ||
+    cmd === 'tree' ||
+    cmd === 'diff' ||
+    cmd === 'compare' ||
+    cmd === 'logs' ||
+    cmd === 'events' ||
+    (cmd === 'study' && (sub === 'list' || sub === 'show')) ||
+    (cmd === 'run' && sub === 'show');
+
+  const store = new Store(root, { readOnly: isReadOnlyCommand });
+  try {
+    switch (cmd) {
+      case 'status': {
+        const studies = store.list<Study>('studies')
+          .filter(s => !values.study || s.id === values.study)
+          .map(s => ({ ...s, budget_usage: studyBudgetUsage(store, s.id) }));
+        const runs = store.list<Run>('runs').filter(r => !values.study || r.study_id === values.study);
+        const jobs = store.list<Job>('jobs').filter(j => runs.some(r => r.id === j.run_id));
+        return {
+          code: 0,
+          output: {
+            project: store.project,
+            read_only_wal: true,
+            studies,
+            runs_count: runs.length,
+            active_runs: runs.filter(r => r.status === 'active').map(r => r.id),
+            jobs,
+            eval_peeks: store.listEvalPeeks(),
+          },
+        };
+      }
+
+      case 'study': {
+        switch (sub) {
+          case 'list': {
+            const studies = store.list<Study>('studies').map(s => ({ ...s, budget_usage: studyBudgetUsage(store, s.id) }));
+            return { code: 0, output: { studies } };
+          }
+          case 'show': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const study = store.study(studyId);
+            return { code: 0, output: { study, budget_usage: studyBudgetUsage(store, studyId) } };
+          }
+          case 'create': {
+            const title = required(values.title, '--title');
+            const hypothesis = required(values.hypothesis, '--hypothesis');
+            const mode = values.mode ?? (values.config ? 'autonomous' : 'interactive');
+            if (mode === 'autonomous') {
+              const cfgPath = required(values.config, '--config');
+              const cfg = JSON.parse(readFileSync(resolve(cfgPath), 'utf8'));
+              const study = createAutonomousStudy(store, {
+                ...cfg,
+                title,
+                hypothesis,
+                ...(values['root-run'] ? { root_run_id: values['root-run'] } : {}),
+              });
+              return { code: 0, output: { study } };
+            }
+            const study = createStudy(store, title, hypothesis);
+            return { code: 0, output: { study } };
+          }
+          case 'approve': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: { study: approveAutonomousStudy(store, studyId) } };
+          }
+          case 'adopt-baseline': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const runId = required(values.run, '--run');
+            return { code: 0, output: { study: adoptBaselineRun(store, studyId, runId) } };
+          }
+          case 'propose-unlock': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const patch = required(values.patch, '--patch');
+            const reason = required(values.reason, '--reason');
+            const study = proposeStudyUnlock(store, studyId, patch, reason, values.by ?? 'cli');
+            return { code: 0, output: { study } };
+          }
+          case 'approve-unlock': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: approveStudyUnlock(store, studyId) };
+          }
+          case 'reject-unlock': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: { study: rejectStudyUnlock(store, studyId, values.reason) } };
+          }
+          default:
+            throw new Error(`Unknown study subcommand: ${sub ?? '(none)'}`);
+        }
+      }
+
+      case 'run': {
+        switch (sub) {
+          case 'propose': {
+            const studyId = required(values.study, '--study');
+            const specFile = required(values.spec, '--spec');
+            const specObj = JSON.parse(readFileSync(resolve(specFile), 'utf8'));
+            const study = store.study(studyId);
+            const run = study.mode === 'autonomous'
+              ? prepareAutonomousRun(store, studyId, specObj)
+              : propose(store, studyId, specObj);
+            return { code: 0, output: { run } };
+          }
+          case 'approve': {
+            const runId = required(arg3 ?? values.run, '<run_id>');
+            return { code: 0, output: { run: approve(store, runId) } };
+          }
+          case 'launch': {
+            const runId = required(arg3 ?? values.run, '<run_id>');
+            const job = launch(store, runId);
+            return { code: 0, output: { job, run: store.run(runId) } };
+          }
+          case 'show': {
+            const runId = required(arg3 ?? values.run, '<run_id>');
+            const run = store.run(runId);
+            const job = store.jobFor(runId) ?? null;
+            const metrics = run.ingestion === 'complete' ? metricPoints(store, run) : readLiveMetrics(store, run);
+            return { code: 0, output: { run, job, metrics, live: run.status === 'active' } };
+          }
+          default:
+            throw new Error(`Unknown run subcommand: ${sub ?? '(none)'}`);
+        }
+      }
+
+      case 'runs': {
+        let runs = store.list<Run>('runs');
+        if (values.study) runs = runs.filter(r => r.study_id === values.study);
+        if (values.status) runs = runs.filter(r => r.status === values.status);
+        const limit = values.limit ? Math.max(1, Number(values.limit)) : runs.length;
+        const sliced = runs.slice(-limit).reverse().map(run => {
+          const pts = run.ingestion === 'complete' ? metricPoints(store, run) : readLiveMetrics(store, run);
+          const primary = pts.filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step).at(-1) ?? null;
+          return {
+            id: run.id,
+            study_id: run.study_id,
+            parent_run_id: run.parent_run_id ?? null,
+            name: run.spec.name,
+            status: run.status,
+            protocol_epoch: run.protocol_epoch ?? 1,
+            metric: run.spec.metric,
+            final_metric: primary,
+            worktree_branch: run.worktree_branch ?? null,
+            diff_stats: run.diff_stats ?? null,
+            ingestion: run.ingestion,
+          };
+        });
+        return { code: 0, output: { total: runs.length, runs: sliced } };
+      }
+
+      case 'tree': {
+        const tree = buildRunTree(store, values.study);
+        return { code: 0, output: { study_id: values.study ?? null, tree } };
+      }
+
+      case 'diff': {
+        const runId = required(sub ?? values.run, '<run_id>');
+        const run = store.run(runId);
+        const patchFile = run.diff_stats?.patch_path
+          ? resolve(store.root, run.diff_stats.patch_path)
+          : join(runDirectory(store, runId), 'diff.patch');
+        const patch = existsSync(patchFile) ? readFileSync(patchFile, 'utf8') : null;
+        const mutableDiff = runMutableDiffVsParent(store, run);
+        return {
+          code: 0,
+          output: {
+            run_id: run.id,
+            parent_run_id: run.parent_run_id ?? null,
+            worktree_branch: run.worktree_branch ?? null,
+            diff_stats: run.diff_stats ?? null,
+            mutable_diff: mutableDiff,
+            patch,
+          },
+        };
+      }
+
+      case 'compare': {
+        let baselineIds: string[] = [];
+        let candidateIds: string[] = [];
+        if (values.baseline || values.candidate) {
+          baselineIds = required(values.baseline, '--baseline').split(',').map(s => s.trim()).filter(Boolean);
+          candidateIds = required(values.candidate, '--candidate').split(',').map(s => s.trim()).filter(Boolean);
+        } else {
+          baselineIds = [required(sub, '<baseline_id>')];
+          candidateIds = [required(arg3, '<candidate_id>')];
+        }
+        const aggregation = (values.aggregation ?? 'final') as AggregationPoint;
+        if (!['final', 'best', 'mean'].includes(aggregation)) {
+          throw new Error('--aggregation must be final, best, or mean');
+        }
+        const rngSeed = values.seed !== undefined ? Number(values.seed) : 20261210;
+        if (!Number.isInteger(rngSeed)) throw new Error('--seed must be an integer');
+        const comparison = compareRunsStatistical(store, baselineIds, candidateIds, { aggregation, rngSeed });
+        return { code: 0, output: comparison };
+      }
+
+      case 'logs': {
+        const runId = required(sub ?? values.run, '<run_id>');
+        const run = store.run(runId);
+        const tailBytes = values.tail ? Math.max(256, Math.min(65536, Number(values.tail))) : 6000;
+        const dir = runDirectory(store, runId);
+        return {
+          code: 0,
+          output: {
+            run_id: runId,
+            status: run.status,
+            stdout: readTail(join(dir, 'stdout.log'), tailBytes),
+            stderr: readTail(join(dir, 'stderr.log'), tailBytes),
+            supervisor: readTail(join(dir, 'supervisor.log'), tailBytes),
+            ...(run.status === 'active' ? { live_metrics: readLiveMetrics(store, run) } : {}),
+          },
+        };
+      }
+
+      case 'cancel': {
+        const runId = required(sub ?? values.run, '<run_id>');
+        const job = values.orphan ? await stopManagedRun(store, runId) : requestCancellation(store, runId);
+        return { code: 0, output: { job } };
+      }
+
+      case 'events': {
+        const events = store.events({
+          limit: values.limit ? Number(values.limit) : 100,
+          since_seq: values.since !== undefined ? Number(values.since) : undefined,
+          aggregate_id: values.aggregate,
+          type: values.type,
+        });
+        return { code: 0, output: { count: events.length, events } };
+      }
+
+      default:
+        throw new Error(`Unknown command: ${cmd}`);
+    }
+  } finally {
+    store.close();
+  }
+}
+
+const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+if (isEntrypoint) {
+  const compact = process.argv.includes('--json');
+  runMlctl(process.argv.slice(2))
+    .then(({ code, output }) => {
+      if (output && typeof output === 'object' && 'help' in output && !compact) {
+        console.log((output as { help: string }).help);
+      } else {
+        console.log(compact ? JSON.stringify(output) : JSON.stringify(output, null, 2));
+      }
+      process.exitCode = code;
+    })
+    .catch(error => {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(compact ? JSON.stringify({ error: msg }) : JSON.stringify({ error: msg }, null, 2));
+      process.exitCode = 1;
+    });
+}
