@@ -81,6 +81,7 @@ export interface AutonomousStudyConfig {
   max_total_wall_time_sec: number;
   promote_after_seeds?: number;
   keep_top_k?: number;
+  auto_prune?: boolean;
   watchdogs?: WatchdogConfig;
   approved_at: string | null;
   approval_digest: string | null;

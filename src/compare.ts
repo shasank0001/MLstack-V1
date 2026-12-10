@@ -295,6 +295,7 @@ export interface RunTreeNode {
   diff_stats: Run['diff_stats'];
   diagnostics_summary: {
     flags: string[];
+    wall_time_sec: number | null;
     peak_vram_mib: number | null;
     steps_per_sec: number | null;
     loss_slope_overall: number | null;
@@ -341,6 +342,7 @@ export function buildRunTree(store: Store, studyId?: string): RunTreeNode[] {
       diff_stats: run.diff_stats ?? null,
       diagnostics_summary: run.diagnostics ? {
         flags: run.diagnostics.flags,
+        wall_time_sec: run.diagnostics.wall_time_sec,
         peak_vram_mib: run.diagnostics.peak_vram_mib,
         steps_per_sec: run.diagnostics.steps_per_sec,
         loss_slope_overall: run.diagnostics.loss_slope_overall,

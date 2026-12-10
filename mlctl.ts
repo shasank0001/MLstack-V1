@@ -54,7 +54,7 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl profile show [name]
   mlctl profile list
   mlctl inspect <path> [--label <col>] [--no-cache]
-  mlctl run propose --study <study_id> --spec <file>
+  mlctl run propose --study <study_id> (--spec <file> | --spec-json <json> | --name <n> [--parent <id>] [--seed <int>])
   mlctl run approve <run_id> [--yes]                (human TTY confirmation required)
   mlctl run launch <run_id>
   mlctl run show <run_id>
@@ -147,6 +147,11 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
       reason: { type: 'string' },
       by: { type: 'string' },
       spec: { type: 'string' },
+      'spec-json': { type: 'string' },
+      name: { type: 'string' },
+      parent: { type: 'string' },
+      'split-digest': { type: 'string' },
+      'split-role': { type: 'string' },
       status: { type: 'string' },
       limit: { type: 'string' },
       since: { type: 'string' },
@@ -169,7 +174,7 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
   }
   if (cmd === 'inspect') {
     const targetPath = required(sub, '<path>');
-    const root = resolve(values.project ?? process.cwd());
+    const root = resolve(values.project ?? process.env.MLSTACK_PROJECT ?? process.cwd());
     const result = inspectDataset(targetPath, {
       projectRoot: root,
       labelColumn: values.label,
@@ -183,7 +188,7 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
     throw new Error(`Unknown profile subcommand: ${sub}`);
   }
 
-  const root = resolve(values.project ?? process.cwd());
+  const root = resolve(values.project ?? process.env.MLSTACK_PROJECT ?? process.cwd());
   const isReadOnlyCommand =
     cmd === 'status' ||
     cmd === 'runs' ||
@@ -312,11 +317,25 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
         switch (sub) {
           case 'propose': {
             const studyId = required(values.study, '--study');
-            const specFile = required(values.spec, '--spec');
-            const specObj = JSON.parse(readFileSync(resolve(specFile), 'utf8'));
+            let specObj: Record<string, unknown>;
+            if (values.spec) {
+              specObj = JSON.parse(readFileSync(resolve(values.spec), 'utf8')) as Record<string, unknown>;
+            } else if (values['spec-json']) {
+              specObj = JSON.parse(values['spec-json']) as Record<string, unknown>;
+            } else if (values.name) {
+              specObj = {
+                name: values.name,
+                ...(values.parent ? { parent_run_id: values.parent } : {}),
+                ...(values.seed !== undefined ? { seed: parseIntFlag(values.seed, '--seed', -2147483648) } : {}),
+                ...(values['split-digest'] ? { split_digest: values['split-digest'] } : {}),
+                ...(values['split-role'] ? { split_role: values['split-role'] } : {}),
+              };
+            } else {
+              throw new Error('Missing required argument: --spec, --spec-json, or --name');
+            }
             const study = store.study(studyId);
             const run = study.mode === 'autonomous'
-              ? prepareAutonomousRun(store, studyId, specObj)
+              ? prepareAutonomousRun(store, studyId, specObj as Parameters<typeof prepareAutonomousRun>[2])
               : propose(store, studyId, specObj);
             return { code: 0, output: { run } };
           }

@@ -38,6 +38,7 @@ export interface CreateAutonomousStudyInput {
   max_total_wall_time_sec: number;
   promote_after_seeds?: number;
   keep_top_k?: number;
+  auto_prune?: boolean;
   watchdogs?: WatchdogConfig;
   root_run_id?: string;
 }
@@ -239,6 +240,7 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
       max_total_wall_time_sec: input.max_total_wall_time_sec,
       ...(input.promote_after_seeds !== undefined ? { promote_after_seeds: input.promote_after_seeds } : {}),
       ...(input.keep_top_k !== undefined ? { keep_top_k: input.keep_top_k } : {}),
+      ...(input.auto_prune !== undefined ? { auto_prune: !!input.auto_prune } : {}),
       ...(input.watchdogs ? { watchdogs: input.watchdogs } : {}),
       approved_at: null,
       approval_digest: null,

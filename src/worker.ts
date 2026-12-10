@@ -20,6 +20,7 @@ import {
   sampleGpuTelemetryAsync,
 } from './watchdogs.js';
 import { computeAndSaveDiagnostics } from './diagnostics.js';
+import { applyRetentionPolicy } from './retention.js';
 import { dispatchAsyncSinks } from './telemetry-sink.js';
 import { readTail } from './evidence.js';
 import type { MetricPoint, Run, Study, WatchdogTrigger } from './types.js';
@@ -425,6 +426,9 @@ async function main() {
   }
   ingest(store, run.id);
   const diag = computeAndSaveDiagnostics(store, run.id);
+  if (study.mode === 'autonomous' && study.config?.auto_prune) {
+    try { applyRetentionPolicy(store, study.id); } catch { /* Best-effort post-run auto-prune. */ }
+  }
   appendWakeup(store.state, {
     event: 'run.settled',
     run_id: run.id,

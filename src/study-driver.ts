@@ -113,6 +113,16 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
   }
   if (packet.best_run) {
     lines.push(`Current best (epoch ${packet.best_run.protocol_epoch}): ${packet.best_run.id} (${packet.best_run.name}) ${packet.best_run.metric}=${packet.best_run.value}`);
+    if (
+      packet.locks_and_budget &&
+      packet.locks_and_budget.promote_after_seeds > 1 &&
+      packet.best_run.id !== packet.study.root_run_id &&
+      packet.locks_and_budget.runs_remaining <= packet.locks_and_budget.promote_after_seeds - 1
+    ) {
+      lines.push(
+        `PROMOTION PRIORITY: Best run ${packet.best_run.id} is not yet promoted and only ${packet.locks_and_budget.runs_remaining} run(s) remain (promote_after_seeds=${packet.locks_and_budget.promote_after_seeds}). Reserve remaining slot(s) to run distinct seed(s) with identical code and call \`mlctl study promote\`.`,
+      );
+    }
   }
   if (packet.latest_run) {
     const lr = packet.latest_run;
@@ -127,7 +137,7 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
     'Instructions (fresh context turn — do not rely on prior chat history):',
     '1. Inspect `runs_tree`, `latest_run.diagnostics`, `latest_run.diff_excerpt`, and `research_summary` in this packet.',
     '2. Form ONE focused, falsifiable hypothesis modifying only `mutable_paths`.',
-    '3. Propose via `mlctl run propose --study <id> --spec <spec.json> --json`, edit only `mutable_paths` inside the returned worktree, and launch via `mlctl run launch <run_id> --json`.',
+    '3. Propose via `mlctl run propose --study <id> --name <n> --parent <id> --seed <int> --json` (or `--spec <file>` / `--spec-json <json>`), edit only `mutable_paths` inside the returned worktree, and launch via `mlctl run launch <run_id> --json`.',
     '4. Update `research/summary.md` concisely with the hypothesis and run ID. Never touch `immutable_paths` directly; use `mlctl study propose-unlock` if the evaluator/protocol itself is broken.',
   );
   return lines.join('\n');
@@ -299,7 +309,8 @@ export async function runAutonomousStudyLoop(
     waitForActiveRuns?: (activeRunIds: string[]) => Promise<void>;
   },
 ): Promise<AutonomousLoopResult> {
-  const maxIter = Math.max(1, Math.min(100, options.maxIterations ?? 10));
+  const initial = buildStudyStatePacket(store, studyId);
+  const maxIter = Math.max(1, Math.min(100, options.maxIterations ?? initial.locks_and_budget?.runs_remaining ?? 10));
   const packets: StudyStatePacket[] = [];
   let executed = 0;
 
