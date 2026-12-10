@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { Store, id, now } from './store.js';
 import { assertApproval, ingest, metricsPath, runDirectory } from './core.js';
 import { provenance, executionDigest } from './provenance.js';
-import { assertAutonomousStudyReady, verifyWorktreeLocks } from './study.js';
+import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, verifyWorktreeLocks } from './study.js';
 import { archiveRunDiff, commitWorktreeSnapshot, gitRefExists } from './worktree.js';
 import { alive } from './process.js';
 import type { Job, ProcessIdentity } from './types.js';
@@ -21,20 +21,21 @@ export function launch(store: Store, runId: string): Job {
     const study = store.study(run.study_id);
     if (study.mode === 'autonomous') {
       assertAutonomousStudyReady(store, study);
+      assertAutonomousRunMatchesStudy(study, run);
       if (!run.worktree_path || !run.worktree_branch) {
         throw new Error('Autonomous runs require an isolated git worktree');
       }
       const wtPath = resolve(store.root, run.worktree_path);
       if (!existsSync(wtPath)) throw new Error(`Run worktree is missing: ${run.worktree_path}`);
-      verifyWorktreeLocks(study, wtPath);
+      const verified = verifyWorktreeLocks(study, wtPath);
       let parentRef = study.base_ref!;
       if (run.parent_run_id) {
         const parent = store.run(run.parent_run_id);
-        if (parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+        if ((parent.protocol_epoch ?? 1) === (study.protocol_epoch ?? 1) && parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
           parentRef = parent.worktree_branch;
         }
       }
-      commitWorktreeSnapshot(wtPath, run.id, study.config?.mutable_paths);
+      commitWorktreeSnapshot(wtPath, run.id, verified.modified_mutable_files);
       run.diff_stats = archiveRunDiff(store, run, parentRef, wtPath);
       run.provenance = provenance(wtPath, run.spec);
       run.approval_digest = executionDigest(run.spec, run.provenance);
@@ -88,7 +89,7 @@ export function requestCancellation(store: Store, runId: string): Job {
   });
 }
 
-interface GroupMember extends ProcessIdentity { group: number; session: number; }
+export interface GroupMember extends ProcessIdentity { group: number; session: number; }
 function groupMember(pid: number, boot: string): GroupMember | null {
   try {
     const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -97,13 +98,13 @@ function groupMember(pid: number, boot: string): GroupMember | null {
     return { pid, start: fields[19], boot, group: Number(fields[2]), session: Number(fields[3]) };
   } catch { return null; }
 }
-function groupMembers(group: number): GroupMember[] {
+export function groupMembers(group: number): GroupMember[] {
   const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
   return readdirSync('/proc').filter(name => /^\d+$/.test(name))
     .map(name => groupMember(Number(name), boot))
     .filter((member): member is GroupMember => !!member && member.group === group);
 }
-const sameProcess = (a: ProcessIdentity, b: ProcessIdentity) => a.pid === b.pid && a.start === b.start && a.boot === b.boot;
+export const sameProcess = (a: ProcessIdentity, b: ProcessIdentity) => a.pid === b.pid && a.start === b.start && a.boot === b.boot;
 
 /** Caller must obtain human approval before invoking this operation. */
 export async function stopManagedRun(store: Store, runId: string): Promise<Job> {

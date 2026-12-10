@@ -49,22 +49,32 @@ export function gitRefExists(root: string, ref: string): boolean {
   }
 }
 
-/** Parse `git status --porcelain`, optionally ignoring `.mlstack/`. */
-export function gitStatusEntries(cwd: string, ignoreMlstack = true): { status: string; path: string }[] {
-  const raw = git(cwd, ['status', '--porcelain=v1', '-uall'], 5000);
-  const entries: { status: string; path: string }[] = [];
-  for (const line of raw.split('\n')) {
-    if (!line || line.length < 4) continue;
-    const status = line.slice(0, 2);
-    let filePath = line.slice(3);
-    // Handle renamed files "old -> new"
-    const arrow = filePath.indexOf(' -> ');
-    if (arrow !== -1) filePath = filePath.slice(arrow + 4);
-    if (filePath.startsWith('"') && filePath.endsWith('"')) {
-      filePath = filePath.slice(1, -1);
+export interface GitStatusEntry {
+  status: string;
+  path: string;
+  oldPath?: string;
+}
+
+/**
+ * Parse `git status --porcelain=v1 -z -uall` safely using NUL-delimited records.
+ * Avoids C-quoting ambiguity and preserves both destination and source paths on renames/copies.
+ */
+export function gitStatusEntries(cwd: string, ignoreMlstack = true): GitStatusEntry[] {
+  const raw = git(cwd, ['status', '--porcelain=v1', '-z', '-uall'], 5000);
+  const tokens = raw.split('\0');
+  const entries: GitStatusEntry[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (!token || token.length < 4) continue;
+    const status = token.slice(0, 2);
+    const filePath = token.slice(3);
+    const isRenameOrCopy = status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C';
+    let oldPath: string | undefined;
+    if (isRenameOrCopy && i + 1 < tokens.length) {
+      oldPath = tokens[++i];
     }
     if (ignoreMlstack && (filePath === '.mlstack' || filePath.startsWith('.mlstack/'))) continue;
-    entries.push({ status, path: filePath });
+    entries.push(oldPath !== undefined ? { status, path: filePath, oldPath } : { status, path: filePath });
   }
   return entries;
 }
@@ -153,30 +163,35 @@ export function createRunWorktree(store: Store, run: Run, options: CreateWorktre
 
   git(store.root, ['worktree', 'add', '-b', branch, wtPath, options.baseRef]);
 
-  const symlinks: Record<string, string> = {};
-  if (options.symlinkCaches) {
-    for (const [relTarget, hostSource] of Object.entries(options.symlinkCaches)) {
-      const cleanRel = validateRelativeWorktreePath(relTarget);
-      if (!hostSource || !existsSync(hostSource)) {
-        throw new Error(`Symlink cache source does not exist: ${hostSource}`);
+  try {
+    const symlinks: Record<string, string> = {};
+    if (options.symlinkCaches) {
+      for (const [relTarget, hostSource] of Object.entries(options.symlinkCaches)) {
+        const cleanRel = validateRelativeWorktreePath(relTarget);
+        if (!hostSource || !existsSync(hostSource)) {
+          throw new Error(`Symlink cache source does not exist: ${hostSource}`);
+        }
+        const realSource = realpathSync(hostSource);
+        const dest = resolve(wtPath, cleanRel);
+        const relCheck = relative(wtPath, dest);
+        if (relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) {
+          throw new Error(`Symlink target escapes worktree: ${cleanRel}`);
+        }
+        if (existsSync(dest) || lstatSyncSafe(dest) !== null) {
+          throw new Error(`Symlink target already exists in worktree: ${cleanRel}`);
+        }
+        mkdirSync(dirname(dest), { recursive: true });
+        symlinkSync(realSource, dest);
+        symlinks[cleanRel] = realSource;
       }
-      const realSource = realpathSync(hostSource);
-      const dest = resolve(wtPath, cleanRel);
-      const relCheck = relative(wtPath, dest);
-      if (relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) {
-        throw new Error(`Symlink target escapes worktree: ${cleanRel}`);
-      }
-      if (existsSync(dest) || (lstatSyncSafe(dest) !== null)) {
-        throw new Error(`Symlink target already exists in worktree: ${cleanRel}`);
-      }
-      mkdirSync(dirname(dest), { recursive: true });
-      symlinkSync(realSource, dest);
-      symlinks[cleanRel] = realSource;
     }
-  }
 
-  const { outputsDir, checkpointsDir } = runOutputDirectories(store, run.id);
-  return { worktreePath: wtPath, branch, outputsDir, checkpointsDir, symlinks };
+    const { outputsDir, checkpointsDir } = runOutputDirectories(store, run.id);
+    return { worktreePath: wtPath, branch, outputsDir, checkpointsDir, symlinks };
+  } catch (error) {
+    removeRunWorktree(store.root, wtPath, branch);
+    throw error;
+  }
 }
 
 function lstatSyncSafe(path: string) {
@@ -185,7 +200,7 @@ function lstatSyncSafe(path: string) {
 
 export function removeRunWorktree(root: string, worktreePath: string, branch?: string | null): void {
   if (existsSync(worktreePath)) {
-    git(root, ['worktree', 'remove', '--force', worktreePath]);
+    try { git(root, ['worktree', 'remove', '--force', worktreePath]); } catch { /* Best-effort worktree cleanup. */ }
   }
   if (branch && gitRefExists(root, branch)) {
     try { git(root, ['branch', '-D', branch]); } catch { /* Best-effort branch cleanup. */ }
@@ -245,11 +260,12 @@ export function computeMutableDiffStats(
 }
 
 /** Commit worktree changes on the run's branch so child worktrees can branch cleanly from this run. */
-export function commitWorktreeSnapshot(worktreePath: string, runId: string, mutablePaths?: string[]): string | null {
+export function commitWorktreeSnapshot(worktreePath: string, runId: string, modifiedFiles?: string[]): string | null {
   const entries = gitStatusEntries(worktreePath, true);
   if (entries.length === 0) return gitHead(worktreePath);
-  if (mutablePaths && mutablePaths.length > 0) {
-    git(worktreePath, ['add', '--', ...mutablePaths]);
+  if (modifiedFiles) {
+    if (modifiedFiles.length === 0) return gitHead(worktreePath);
+    git(worktreePath, ['add', '-A', '--', ...modifiedFiles]);
   } else {
     git(worktreePath, ['add', '-u']);
   }

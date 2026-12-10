@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store, now } from './store.js';
-import { assertApproval, ingest, metricPoints, metricsPath, readLiveMetrics, runDirectory, runWorkspaceRoot, snapshotSource } from './core.js';
+import { assertApproval, ingest, metricPoints, metricsJsonlPath, metricsPath, readLiveMetrics, runDirectory, runWorkspaceRoot, snapshotSource } from './core.js';
 import { captureTrainingEnvironment } from './artifacts.js';
-import { assertAutonomousStudyReady, studyBudgetUsage, verifyWorktreeLocks } from './study.js';
+import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, studyBudgetUsage, verifyWorktreeLocks } from './study.js';
+import { groupMembers, sameProcess, type GroupMember } from './supervisor.js';
 import { runOutputDirectories } from './worktree.js';
 import { identity, alive } from './process.js';
 import {
@@ -15,13 +16,15 @@ import {
   evaluateTier1Watchdogs,
   evaluateTier2Watchdogs,
   readOutputBytes,
-  readProcessCpuTicks,
+  readProcessGroupCpuTicks,
   sampleGpuTelemetry,
 } from './watchdogs.js';
 import { computeAndSaveDiagnostics } from './diagnostics.js';
 import { dispatchAsyncSinks } from './telemetry-sink.js';
 import { readTail } from './evidence.js';
 import type { MetricPoint, Run, Study, WatchdogTrigger } from './types.js';
+
+const GPU_CAPABLE_LAUNCHERS = new Set(['uv', 'torchrun', 'accelerate', 'conda', 'mamba', 'poetry', 'deepspeed']);
 
 interface PhaseResult {
   code: number | null;
@@ -50,18 +53,22 @@ async function runPhase(
   let escalation: NodeJS.Timeout | undefined;
   let stopReason: string | null = null;
   let watchdogTrigger: WatchdogTrigger | null = null;
+  let groupAnchors: GroupMember[] = [];
 
   const dir = runDirectory(store, run.id);
   const stdoutPath = join(dir, 'stdout.log');
   const stderrPath = join(dir, 'stderr.log');
-  const jsonlPath = join(dir, 'metrics.jsonl');
+  const jsonlPath = metricsJsonlPath(store, run);
 
   const wdConfig = study.config?.watchdogs;
   const heartbeatIntervalMs = Math.max(2000, Math.min(5000, wdConfig?.heartbeat_interval_ms ?? 2500));
-  const idleTracker = createIdleTracker(executionStart);
-  const isPython = /^python(?:\d+(?:\.\d+)*)?$/.test((command[0] ?? '').split('/').at(-1) ?? '');
-  let lastHeartbeatMs = Date.now();
-  let lastWatchdogCheckMs = Date.now();
+  const phaseStartMs = Date.now();
+  const initialOutBytes = readOutputBytes([stdoutPath, stderrPath, jsonlPath]);
+  const idleTracker = createIdleTracker(phaseStartMs, initialOutBytes);
+  const exeBase = (command[0] ?? '').split('/').at(-1) ?? '';
+  const shouldSampleGpu = /^python(?:\d+(?:\.\d+)*)?$/.test(exeBase) || GPU_CAPABLE_LAUNCHERS.has(exeBase);
+  let lastHeartbeatMs = phaseStartMs;
+  let lastWatchdogCheckMs = phaseStartMs;
 
   const child = spawn(command[0]!, command.slice(1), {
     cwd,
@@ -70,6 +77,16 @@ async function runPhase(
     env,
   });
   let childRef = child.pid ? identity(child.pid) : null;
+
+  const verifiedLivingGroup = (groupPid: number): GroupMember[] => {
+    const members = groupMembers(groupPid);
+    if (!members.length) return [];
+    if (members.some(m => m.session !== groupPid)) return [];
+    if (groupAnchors.length > 0 && !members.some(m => groupAnchors.some(a => sameProcess(m, a)))) return [];
+    groupAnchors = members;
+    return members;
+  };
+
   const stop = (reason: string, trigger: WatchdogTrigger | null = null) => {
     if (stopReason) return;
     stopReason = reason;
@@ -81,10 +98,18 @@ async function runPhase(
       } catch { /* Best-effort watchdog event logging. */ }
     }
     if (child.pid && alive(childRef)) {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch { /* Already exited. */ }
-      escalation = setTimeout(() => {
-        try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* Group exited. */ }
-      }, 1500);
+      const pid = child.pid;
+      groupAnchors = groupMembers(pid);
+      if (groupAnchors.length > 0 && groupAnchors.every(m => m.session === pid)) {
+        try { process.kill(-pid, 'SIGTERM'); } catch { /* Already exited. */ }
+        escalation = setTimeout(() => {
+          // PID-reuse-safe SIGKILL: re-verify living anchored group members in the exact same session.
+          const remaining = verifiedLivingGroup(pid);
+          if (remaining.length > 0 && remaining.some(m => alive(m))) {
+            try { process.kill(-pid, 'SIGKILL'); } catch { /* Group exited. */ }
+          }
+        }, 1500);
+      }
     }
   };
   const onTerm = () => stop('Supervisor received termination signal');
@@ -112,19 +137,20 @@ async function runPhase(
       pollTimer = setInterval(() => {
         try {
           const nowMs = Date.now();
-          const elapsedSec = (nowMs - executionStart) / 1000;
+          const totalElapsedSec = (nowMs - executionStart) / 1000;
+          const phaseElapsedSec = (nowMs - phaseStartMs) / 1000;
           const active = store.job(jobId);
           if (active.cancel_requested) {
             stop('User requested cancellation');
             return;
           }
-          if (elapsedSec >= timeoutSeconds) {
+          if (totalElapsedSec >= timeoutSeconds) {
             stop('Approved wall-time limit reached', {
               tier: 1,
               code: 'wall_time',
-              reason: `Approved wall-time limit reached (${Math.round(elapsedSec)}s >= ${timeoutSeconds}s)`,
+              reason: `Approved wall-time limit reached (${Math.round(totalElapsedSec)}s >= ${timeoutSeconds}s)`,
               triggered_at: now(),
-              evidence: { elapsed_sec: Math.round(elapsedSec), timeout_sec: timeoutSeconds },
+              evidence: { elapsed_sec: Math.round(totalElapsedSec), timeout_sec: timeoutSeconds },
             });
             return;
           }
@@ -132,17 +158,17 @@ async function runPhase(
           // Run watchdogs & GPU telemetry on heartbeat cadence (2-5s) to keep WAL contention-free.
           if (nowMs - lastWatchdogCheckMs >= heartbeatIntervalMs) {
             lastWatchdogCheckMs = nowMs;
-            const gpuSample = isPython ? sampleGpuTelemetry(600) : null;
+            const gpuSample = shouldSampleGpu ? sampleGpuTelemetry(600) : null;
             telemetry.record(gpuSample);
             const livePoints = readLiveMetrics(store, run);
-            const rawJsonl = existsSync(jsonlPath) ? readFileSync(jsonlPath, 'utf8').slice(-32768) : '';
+            const rawJsonl = existsSync(jsonlPath) ? readTail(jsonlPath, 32000).text : '';
             const logTail = `${readTail(stdoutPath, 4000).text}\n${readTail(stderrPath, 4000).text}`;
-            const cpuTicks = child.pid ? readProcessCpuTicks(child.pid) : null;
+            const cpuTicks = child.pid ? readProcessGroupCpuTicks(child.pid) : null;
             const outputBytes = readOutputBytes([stdoutPath, stderrPath, jsonlPath]);
 
             const t1 = evaluateTier1Watchdogs({
-              elapsedSec,
-              timeoutSec: timeoutSeconds,
+              elapsedSec: phaseElapsedSec,
+              timeoutSec: Math.max(1, timeoutSeconds - (phaseStartMs - executionStart) / 1000),
               nowMs,
               logTail,
               rawMetricsJsonl: rawJsonl,
@@ -177,7 +203,7 @@ async function runPhase(
 
             if (nowMs - lastHeartbeatMs >= heartbeatIntervalMs) {
               lastHeartbeatMs = nowMs;
-              const summary = telemetry.summary(livePoints, elapsedSec);
+              const summary = telemetry.summary(livePoints, totalElapsedSec);
               store.transaction(() => {
                 const current = store.job(jobId);
                 current.heartbeat_at = now();
@@ -190,7 +216,15 @@ async function runPhase(
       }, 500);
     });
     if (pollTimer) clearInterval(pollTimer);
-    if (escalation) await new Promise(resolve => setTimeout(resolve, 1600));
+    // Wait up to 1.6s only while verified descendants still exist in the managed process group; clear SIGKILL timer once empty.
+    if (escalation && child.pid) {
+      const waitDeadline = Date.now() + 1600;
+      while (Date.now() < waitDeadline && verifiedLivingGroup(child.pid).length > 0) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      clearTimeout(escalation);
+      escalation = undefined;
+    }
     return { ...result, stopReason, watchdogTrigger };
   } finally {
     if (pollTimer) clearInterval(pollTimer);
@@ -233,6 +267,7 @@ async function main() {
     if (study.mode === 'autonomous') {
       const freshStudy = store.study(run.study_id);
       assertAutonomousStudyReady(store, freshStudy);
+      assertAutonomousRunMatchesStudy(freshStudy, run);
       verifyWorktreeLocks(freshStudy, execCwd);
     } else {
       assertApproval(store, run);
@@ -245,24 +280,27 @@ async function main() {
     snapshotSource(store, run);
     verifyPreLaunch();
     const output = metricsPath(store, run);
+    const jsonlPath = metricsJsonlPath(store, run);
     if (existsSync(output)) throw new Error('Metrics output appeared before launch; refusing stale evidence');
     mkdirSync(dirname(output), { recursive: true });
+    mkdirSync(dirname(jsonlPath), { recursive: true });
     const dir = runDirectory(store, run.id);
     const { outputsDir, checkpointsDir } = runOutputDirectories(store, run.id);
-    const jsonlPath = join(dir, 'metrics.jsonl');
     handles.push(openSync(join(dir, 'stdout.log'), 'a', 0o600), openSync(join(dir, 'stderr.log'), 'a', 0o600));
     if (store.job(jobId).cancel_requested) throw new Error('Cancelled before process launch');
-    executionStart = Date.now();
     writeFileSync(join(dir, 'environment.json'), JSON.stringify(captureTrainingEnvironment(run.spec.command, execCwd, Math.min(5000, run.spec.timeout_seconds * 500)), null, 2));
     // The bounded probe is still an execution window: recheck approval/locks and cancellation
     // immediately before starting training, after any source or state changes during it.
     verifyPreLaunch();
     if (store.job(jobId).cancel_requested) throw new Error('Cancelled before process launch');
+    // Start wall-time clock after environment probing completes.
+    executionStart = Date.now();
 
     const pythonHelperDir = fileURLToPath(new URL('../../python', import.meta.url));
     const existingPyPath = process.env.PYTHONPATH;
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? '1',
       PYTHONPATH: existingPyPath ? `${existingPyPath}:${pythonHelperDir}` : pythonHelperDir,
       MLSTACK_RUN_ID: run.id,
       MLSTACK_METRICS_PATH: output,
@@ -279,9 +317,10 @@ async function main() {
 
     let finalResult = trainResult;
     if (!trainResult.stopReason && !trainResult.error && trainResult.code === 0 && run.spec.eval_command?.length) {
-      // Two-phase train -> eval: re-verify immutable locks before launching separate eval process.
+      // Two-phase train -> eval: re-verify study approval, run match, and immutable locks before separate eval process.
       if (study.mode === 'autonomous') {
         const freshStudy = store.study(run.study_id);
+        assertAutonomousRunMatchesStudy(freshStudy, run);
         verifyWorktreeLocks(freshStudy, execCwd);
       }
       if (store.job(jobId).cancel_requested) {

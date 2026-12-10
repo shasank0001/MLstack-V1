@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, statSync } from 'node:fs';
-import { join, dirname, relative, resolve } from 'node:path';
+import { join, dirname, relative, resolve, sep } from 'node:path';
 import { captureRunArtifacts, selectedArtifactPath } from './artifacts.js';
 import { Store, id, now } from './store.js';
 import { saveEvidence, readEvidence } from './evidence.js';
@@ -8,7 +8,7 @@ import type { Study, Run, MetricPoint, MetricsDocument, SplitRole } from './type
 
 export function inferSplitRole(split: string | null, explicit?: SplitRole): SplitRole {
   if (explicit) return explicit;
-  if (split && /\b(test|holdout|heldout|final)\b/i.test(split)) return 'holdout';
+  if (split && /(?:^|[^a-zA-Z0-9])(test|holdout|heldout|final)(?:$|[^a-zA-Z0-9])/i.test(split)) return 'holdout';
   return 'validation';
 }
 
@@ -57,7 +57,13 @@ export function assertApproval(store: Store, run: Run): void {
 }
 export const runDirectory = (store: Store, runId: string) => join(store.state, 'runs', runId);
 export function runWorkspaceRoot(store: Store, run: Run): string {
-  return run.worktree_path ? resolve(store.root, run.worktree_path) : store.root;
+  if (!run.worktree_path) return store.root;
+  const resolved = resolve(store.root, run.worktree_path);
+  const allowedBase = join(store.state, 'worktrees') + sep;
+  if (!resolved.startsWith(allowedBase)) {
+    throw new Error(`Worktree path escapes .mlstack/worktrees: ${run.worktree_path}`);
+  }
+  return resolved;
 }
 export function metricsPath(store: Store, run: Run): string {
   const workspace = runWorkspaceRoot(store, run);
@@ -144,7 +150,31 @@ export function readLiveMetrics(store: Store, run: Run): MetricPoint[] {
     if (statSync(jsonl).size > 32 * 1024 * 1024) return [];
     const raw = readFileSync(jsonl, 'utf8');
     if (!raw.trim()) return [];
-    return parseMetricsJsonl(raw, { toleratePartialTail: true }).metrics;
+    // Tolerate partial trailing line and deduplicate (name, step) for live watchdog monitoring.
+    const lines = raw.split(/\r?\n/);
+    const deduped = new Map<string, MetricPoint>();
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!.trim();
+      if (!line) continue;
+      let parsed: unknown;
+      try { parsed = JSON.parse(line); } catch { if (i === lines.length - 1) break; continue; }
+      if (!parsed || typeof parsed !== 'object') continue;
+      const obj = parsed as Record<string, unknown>;
+      const items: Record<string, unknown>[] =
+        'metrics' in obj && obj.metrics && typeof obj.metrics === 'object' && !Array.isArray(obj.metrics)
+          ? Object.entries(obj.metrics as Record<string, unknown>).map(([name, value]) => ({ name, value, step: obj.step, timestamp: obj.timestamp }))
+          : [obj];
+      for (const p of items) {
+        if (typeof p.name === 'string' && p.name.trim() && typeof p.value === 'number' && Number.isFinite(p.value) &&
+            typeof p.step === 'number' && Number.isSafeInteger(p.step) && p.step >= 0) {
+          deduped.set(JSON.stringify([p.name, p.step]), {
+            name: p.name, value: p.value, step: p.step,
+            ...(typeof p.timestamp === 'number' && Number.isSafeInteger(p.timestamp) && p.timestamp >= 0 ? { timestamp: p.timestamp } : {}),
+          });
+        }
+      }
+    }
+    return [...deduped.values()];
   } catch {
     return [];
   }
@@ -160,7 +190,9 @@ export function ingest(store: Store, runId: string): { status: string; points: n
     const jsonlPath = metricsJsonlPath(store, run);
     const isConfiguredJsonl = !!run.spec.metrics_file?.endsWith('.jsonl');
     const hasJson = !isConfiguredJsonl && existsSync(jsonPath);
-    const hasJsonl = existsSync(jsonlPath);
+    const rawJsonl = existsSync(jsonlPath) ? (statSync(jsonlPath).size > 32 * 1024 * 1024 ? (() => { throw new Error('Metrics document exceeds 32 MiB'); })() : readFileSync(jsonlPath, 'utf8')) : '';
+    const hasNonEmptyJsonl = rawJsonl.trim().length > 0;
+    const hasJsonl = isConfiguredJsonl ? existsSync(jsonlPath) : hasNonEmptyJsonl;
 
     if (!hasJson && !hasJsonl) {
       store.transaction(() => {
@@ -175,16 +207,13 @@ export function ingest(store: Store, runId: string): { status: string; points: n
     let doc: MetricsDocument;
     let sourceLabel = jsonPath;
     if (hasJson && hasJsonl) {
-      if (statSync(jsonPath).size > 32 * 1024 * 1024 || statSync(jsonlPath).size > 32 * 1024 * 1024) {
-        throw new Error('Metrics document exceeds 32 MiB');
-      }
-      const jsonlDoc = parseMetricsJsonl(readFileSync(jsonlPath, 'utf8'));
+      if (statSync(jsonPath).size > 32 * 1024 * 1024) throw new Error('Metrics document exceeds 32 MiB');
+      const jsonlDoc = parseMetricsJsonl(rawJsonl);
       const jsonDoc = validateMetrics(JSON.parse(readFileSync(jsonPath, 'utf8')));
       doc = validateMetrics({ schema_version: 1, metrics: [...jsonlDoc.metrics, ...jsonDoc.metrics] });
       sourceLabel = `${jsonlPath} + ${jsonPath}`;
     } else if (hasJsonl) {
-      if (statSync(jsonlPath).size > 32 * 1024 * 1024) throw new Error('Metrics document exceeds 32 MiB');
-      doc = parseMetricsJsonl(readFileSync(jsonlPath, 'utf8'));
+      doc = parseMetricsJsonl(rawJsonl);
       sourceLabel = jsonlPath;
     } else {
       if (statSync(jsonPath).size > 32 * 1024 * 1024) throw new Error('Metrics document exceeds 32 MiB');
@@ -200,7 +229,8 @@ export function ingest(store: Store, runId: string): { status: string; points: n
       store.put('runs', current); store.event('metrics.ingested', run.id, { points: doc.metrics.length, source: sourceLabel });
       const datasetVersion = current.spec.protocol.dataset;
       const splitDigest = current.spec.split_digest ?? current.spec.protocol.split;
-      if (datasetVersion && splitDigest) {
+      const observedPrimary = doc.metrics.some(p => p.name === current.spec.metric);
+      if (datasetVersion && splitDigest && (observedPrimary || current.status === 'completed')) {
         const role = inferSplitRole(current.spec.protocol.split, current.spec.split_role);
         store.recordEvalPeek(datasetVersion, splitDigest, role, current.id);
       }

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Store, now } from './store.js';
 import { readEvidence } from './evidence.js';
+import { runWorkspaceRoot } from './core.js';
 import type { Run, ArtifactCapture, CaptureManifest, CapturedFile } from './types.js';
 
 export const artifactLimits = { files: 32, fileBytes: 64 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 };
@@ -95,12 +96,15 @@ function probeGpu(timeoutMs: number): {
   }
 }
 
+const ML_LAUNCHERS = new Set(['uv', 'torchrun', 'accelerate', 'conda', 'mamba', 'poetry', 'deepspeed']);
+
 /** Probe GPU/CUDA/driver, workspace lockfiles, and directly approved Python interpreter distributions. */
 export function captureTrainingEnvironment(command: string[], root: string, timeoutMs: number): Record<string, unknown> {
   const lockfiles = probeLockfiles(root);
   const executable = command[0] ?? '';
-  const isPython = /^python(?:\d+(?:\.\d+)*)?$/.test(executable.split('/').at(-1) ?? '');
-  const gpu = isPython ? probeGpu(timeoutMs) : { available: false, driver_version: null, cuda_version: null, devices: [] };
+  const exeBase = executable.split('/').at(-1) ?? '';
+  const isPython = /^python(?:\d+(?:\.\d+)*)?$/.test(exeBase);
+  const gpu = (isPython || ML_LAUNCHERS.has(exeBase)) ? probeGpu(timeoutMs) : { available: false, driver_version: null, cuda_version: null, devices: [] };
   const base = {
     command,
     platform: process.platform,
@@ -216,8 +220,9 @@ export function captureRunArtifacts(store: Store, runId: string, options: { refr
       add('metrics.snapshot.json', 'metrics', Buffer.from(JSON.stringify(document, null, 2)));
     } catch (error) { errors.push(`Metrics evidence unavailable: ${String(error)}`); }
   }
+  const workspace = runWorkspaceRoot(store, run);
   for (const file of run.spec.artifacts ?? []) {
-    try { addFile(`outputs/${file}`, 'output', selectedArtifactPath(store.root, file)); }
+    try { addFile(`outputs/${file}`, 'output', selectedArtifactPath(workspace, file)); }
     catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
   }
   const content = { schema_version: 1 as const, run_id: runId, command: run.spec.command, protocol: run.spec.protocol, source: run.provenance, environment, files, errors };

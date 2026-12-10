@@ -1,19 +1,20 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep, isAbsolute } from 'node:path';
 import { Store, id, now } from './store.js';
-import { provenance, executionDigest, validateSpec } from './provenance.js';
+import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
 import {
   assertCleanGitRepo,
   createRunWorktree,
   createStudyBaseRef,
   gitRefExists,
   gitStatusEntries,
+  removeRunWorktree,
   validateRelativeWorktreePath,
 } from './worktree.js';
-import type { AutonomousStudyConfig, Job, Run, RunSpec, Study, UnlockProposal, WatchdogConfig } from './types.js';
 import { compareRunsStatistical } from './compare.js';
+import type { AutonomousStudyConfig, Job, Run, RunSpec, Study, UnlockProposal, WatchdogConfig } from './types.js';
 
 const MAX_IMMUTABLE_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB — lock small eval/split scripts & manifests, never multi-GB datasets.
 
@@ -56,23 +57,48 @@ function pathMatchesTier(filePath: string, patterns: string[]): boolean {
   return false;
 }
 
+function arraysEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function assertNoSymlinkInRelativePath(baseDir: string, rel: string): void {
+  let cur = baseDir;
+  for (const part of rel.split('/')) {
+    cur = join(cur, part);
+    if (existsSync(cur) || lstatSafe(cur) !== null) {
+      if (lstatSync(cur).isSymbolicLink()) {
+        throw new Error(`Symlink is forbidden at worktree path: ${rel}`);
+      }
+    }
+  }
+}
+
+function lstatSafe(path: string) {
+  try { return lstatSync(path); } catch { return null; }
+}
+
 /** Compute deterministic SHA-256 digest over all immutable_paths files in a root/worktree directory. */
 export function computeImmutableDigest(baseDir: string, immutablePaths: string[]): string {
+  const realBase = realpathSync(baseDir);
   const sorted = [...immutablePaths].sort();
   const hash = createHash('sha256');
   for (const rel of sorted) {
     validateRelativeWorktreePath(rel);
-    const full = resolve(baseDir, rel);
-    const check = relative(baseDir, full);
+    const full = resolve(realBase, rel);
+    const check = relative(realBase, full);
     if (check.startsWith(`..${sep}`) || isAbsolute(check)) {
       throw new Error(`Immutable path escapes workspace: ${rel}`);
     }
+    assertNoSymlinkInRelativePath(realBase, rel);
     if (!existsSync(full)) {
       throw new Error(`Immutable path does not exist: ${rel}`);
     }
     const stat = lstatSync(full);
     if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new Error(`Immutable path must be a regular file (not symlink/directory): ${rel}`);
+    }
+    if (realpathSync(full) !== full) {
+      throw new Error(`Immutable path resolves through a symlink: ${rel}`);
     }
     if (stat.size > MAX_IMMUTABLE_FILE_BYTES) {
       throw new Error(`Immutable path exceeds 4 MiB limit (lock scripts/manifests, not datasets): ${rel}`);
@@ -83,12 +109,21 @@ export function computeImmutableDigest(baseDir: string, immutablePaths: string[]
   return hash.digest('hex');
 }
 
-/** Compute deterministic SHA-256 over immutable_paths directly from a git ref (e.g. mlstack/study-<id>-base). */
+/** Compute deterministic SHA-256 over immutable_paths directly from a git ref, verifying regular file blobs. */
 export function computeImmutableDigestFromRef(repoRoot: string, ref: string, immutablePaths: string[]): string {
   const sorted = [...immutablePaths].sort();
   const hash = createHash('sha256');
   for (const rel of sorted) {
     validateRelativeWorktreePath(rel);
+    const lsTree = execFileSync('git', ['ls-tree', ref, '--', rel], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const mode = lsTree.split(/\s+/)[0];
+    if (mode !== '100644' && mode !== '100755') {
+      throw new Error(`Immutable path in ${ref} must be a regular tracked file blob (got mode ${mode ?? 'missing'}): ${rel}`);
+    }
     const content = execFileSync('git', ['show', `${ref}:${rel}`], {
       cwd: repoRoot,
       maxBuffer: MAX_IMMUTABLE_FILE_BYTES + 1024,
@@ -139,6 +174,15 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
       throw new Error(`Path cannot be in both immutable_paths and mutable_paths: ${mut}`);
     }
   }
+  if (input.symlink_caches) {
+    for (const relTarget of Object.keys(input.symlink_caches)) {
+      const clean = validateRelativeWorktreePath(relTarget);
+      if (pathMatchesTier(clean, immutable_paths) || pathMatchesTier(clean, mutable_paths) ||
+          immutable_paths.some(p => pathMatchesTier(p, [clean])) || mutable_paths.some(p => pathMatchesTier(p, [clean]))) {
+        throw new Error(`symlink_caches target cannot overlap immutable_paths or mutable_paths: ${clean}`);
+      }
+    }
+  }
   if (!Number.isInteger(input.max_runs) || input.max_runs < 1 || input.max_runs > 10000) {
     throw new Error('max_runs must be an integer between 1 and 10000');
   }
@@ -160,45 +204,50 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
 
   const studyId = id('study');
   const baseRef = createStudyBaseRef(store.root, studyId, adoptedCommit);
-  const immutable_digest = computeImmutableDigestFromRef(store.root, baseRef, immutable_paths);
+  try {
+    const immutable_digest = computeImmutableDigestFromRef(store.root, baseRef, immutable_paths);
 
-  const config: AutonomousStudyConfig = {
-    command_template: input.command_template,
-    ...(input.eval_command_template ? { eval_command_template: input.eval_command_template } : {}),
-    immutable_paths,
-    mutable_paths,
-    immutable_digest,
-    ...(input.allowed_output_paths ? { allowed_output_paths: input.allowed_output_paths.map(validateRelativeWorktreePath) } : {}),
-    ...(input.symlink_caches ? { symlink_caches: input.symlink_caches } : {}),
-    max_runs: input.max_runs,
-    max_wall_time_sec: input.max_wall_time_sec,
-    max_total_wall_time_sec: input.max_total_wall_time_sec,
-    ...(input.promote_after_seeds !== undefined ? { promote_after_seeds: input.promote_after_seeds } : {}),
-    ...(input.keep_top_k !== undefined ? { keep_top_k: input.keep_top_k } : {}),
-    ...(input.watchdogs ? { watchdogs: input.watchdogs } : {}),
-    approved_at: null,
-    approval_digest: null,
-  };
+    const config: AutonomousStudyConfig = {
+      command_template: input.command_template,
+      ...(input.eval_command_template ? { eval_command_template: input.eval_command_template } : {}),
+      immutable_paths,
+      mutable_paths,
+      immutable_digest,
+      ...(input.allowed_output_paths ? { allowed_output_paths: input.allowed_output_paths.map(validateRelativeWorktreePath) } : {}),
+      ...(input.symlink_caches ? { symlink_caches: input.symlink_caches } : {}),
+      max_runs: input.max_runs,
+      max_wall_time_sec: input.max_wall_time_sec,
+      max_total_wall_time_sec: input.max_total_wall_time_sec,
+      ...(input.promote_after_seeds !== undefined ? { promote_after_seeds: input.promote_after_seeds } : {}),
+      ...(input.keep_top_k !== undefined ? { keep_top_k: input.keep_top_k } : {}),
+      ...(input.watchdogs ? { watchdogs: input.watchdogs } : {}),
+      approved_at: null,
+      approval_digest: null,
+    };
 
-  const study: Study = {
-    id: studyId,
-    title: input.title,
-    hypothesis: input.hypothesis,
-    created_at: now(),
-    mode: 'autonomous',
-    status: 'active',
-    protocol_epoch: 1,
-    base_ref: baseRef,
-    root_run_id: input.root_run_id ?? null,
-    config,
-    pending_unlock: null,
-  };
+    const study: Study = {
+      id: studyId,
+      title: input.title,
+      hypothesis: input.hypothesis,
+      created_at: now(),
+      mode: 'autonomous',
+      status: 'active',
+      protocol_epoch: 1,
+      base_ref: baseRef,
+      root_run_id: input.root_run_id ?? null,
+      config,
+      pending_unlock: null,
+    };
 
-  store.transaction(() => {
-    store.put('studies', study);
-    store.event('study.created', study.id, study);
-  });
-  return study;
+    store.transaction(() => {
+      store.put('studies', study);
+      store.event('study.created', study.id, study);
+    });
+    return study;
+  } catch (error) {
+    try { execFileSync('git', ['branch', '-D', baseRef], { cwd: store.root, stdio: ['ignore', 'pipe', 'pipe'] }); } catch { /* Best-effort cleanup. */ }
+    throw error;
+  }
 }
 
 /** Adopt an existing completed interactive baseline run as the study's root parent_run_id. */
@@ -286,11 +335,34 @@ export function assertAutonomousStudyReady(store: Store, study: Study, options: 
   }
 }
 
+/** Verify that an autonomous run's command, eval_command, timeout, and protocol_epoch match the approved study. */
+export function assertAutonomousRunMatchesStudy(study: Study, run: Run): void {
+  const config = study.config;
+  if (!config) throw new Error('Study has no autonomous configuration');
+  if (!arraysEqual(run.spec.command, config.command_template)) {
+    throw new Error('Autonomous run command does not match the approved study command_template');
+  }
+  if (config.eval_command_template) {
+    if (!run.spec.eval_command || !arraysEqual(run.spec.eval_command, config.eval_command_template)) {
+      throw new Error('Autonomous run eval_command does not match the approved study eval_command_template');
+    }
+  } else if (run.spec.eval_command !== undefined) {
+    throw new Error('Autonomous study does not approve an eval_command');
+  }
+  if (run.spec.timeout_seconds > config.max_wall_time_sec) {
+    throw new Error(`Run timeout_seconds (${run.spec.timeout_seconds}s) exceeds study max_wall_time_sec (${config.max_wall_time_sec}s)`);
+  }
+  if ((run.protocol_epoch ?? 1) !== (study.protocol_epoch ?? 1)) {
+    throw new Error(`Run protocol_epoch (${run.protocol_epoch ?? 1}) does not match current study protocol_epoch (${study.protocol_epoch ?? 1})`);
+  }
+}
+
 /**
  * Pre-launch verifier for autonomous worktrees:
- * - Verifies SHA-256 of every immutable_paths entry matches study.config.immutable_digest.
- * - Verifies `git status --porcelain` has no untracked files outside allowed_output_paths (or symlink_caches)
- *   and no edits outside mutable_paths.
+ * - Verifies SHA-256 of every immutable_paths entry matches study.config.immutable_digest (no symlink ancestors).
+ * - Verifies every declared symlink_caches target is still a symlink pointing to realpathSync(hostSource).
+ * - Verifies `git status --porcelain=v1 -z -uall` has no untracked files outside allowed_output_paths/mutable_paths,
+ *   no edits/renames outside mutable_paths (checking both old and new paths), and no symlinks in mutable/output paths.
  */
 export function verifyWorktreeLocks(study: Study, worktreePath: string): {
   ok: true;
@@ -298,7 +370,8 @@ export function verifyWorktreeLocks(study: Study, worktreePath: string): {
   modified_mutable_files: string[];
 } {
   if (!study.config) throw new Error('Study has no autonomous lock configuration');
-  const actualDigest = computeImmutableDigest(worktreePath, study.config.immutable_paths);
+  const realWt = realpathSync(worktreePath);
+  const actualDigest = computeImmutableDigest(realWt, study.config.immutable_paths);
   if (actualDigest !== study.config.immutable_digest) {
     throw new Error(
       `Immutable file integrity check failed (expected ${study.config.immutable_digest.slice(0, 12)}, got ${actualDigest.slice(0, 12)}). ` +
@@ -306,36 +379,56 @@ export function verifyWorktreeLocks(study: Study, worktreePath: string): {
     );
   }
 
-  const symlinkTargets = Object.keys(study.config.symlink_caches ?? {});
-  const allowedOutputs = study.config.allowed_output_paths ?? [];
-  const entries = gitStatusEntries(worktreePath, true);
-  const modifiedMutable: string[] = [];
-
-  for (const entry of entries) {
-    const file = entry.path;
-    if (pathMatchesTier(file, symlinkTargets)) continue;
-    if (pathMatchesTier(file, study.config.immutable_paths)) {
-      throw new Error(`Modification to immutable path is forbidden: ${file}`);
+  // Verify every symlink cache entry is still a symlink to the exact approved host source.
+  const symlinkCaches = study.config.symlink_caches ?? {};
+  const symlinkTargets = Object.keys(symlinkCaches);
+  for (const [relTarget, hostSource] of Object.entries(symlinkCaches)) {
+    const cleanRel = validateRelativeWorktreePath(relTarget);
+    const dest = resolve(realWt, cleanRel);
+    const stat = lstatSafe(dest);
+    if (!stat || !stat.isSymbolicLink()) {
+      throw new Error(`Symlink cache was removed or replaced by non-symlink: ${cleanRel}`);
     }
-    if (entry.status === '??') {
-      if (pathMatchesTier(file, allowedOutputs)) continue;
-      if (pathMatchesTier(file, study.config.mutable_paths)) {
-        modifiedMutable.push(file);
-        continue;
-      }
-      throw new Error(`Untracked file outside allowed outputs and mutable_paths is forbidden: ${file}`);
+    if (!existsSync(hostSource) || realpathSync(dest) !== realpathSync(hostSource)) {
+      throw new Error(`Symlink cache target no longer points to approved source: ${cleanRel}`);
     }
-    if (!pathMatchesTier(file, study.config.mutable_paths)) {
-      throw new Error(`Modification outside mutable_paths is forbidden: ${file}`);
-    }
-    modifiedMutable.push(file);
   }
 
-  return { ok: true, immutable_digest: actualDigest, modified_mutable_files: modifiedMutable };
-}
+  const allowedOutputs = study.config.allowed_output_paths ?? [];
+  const entries = gitStatusEntries(realWt, true);
+  const modifiedMutable = new Set<string>();
 
-function arraysEqual(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
+  for (const entry of entries) {
+    const pathsToCheck = entry.oldPath ? [entry.path, entry.oldPath] : [entry.path];
+    for (const file of pathsToCheck) {
+      if (symlinkTargets.includes(file)) continue;
+      if (pathMatchesTier(file, symlinkTargets)) {
+        throw new Error(`Unexpected file under symlink cache path: ${file}`);
+      }
+      if (pathMatchesTier(file, study.config.immutable_paths)) {
+        throw new Error(`Modification to immutable path is forbidden: ${file}`);
+      }
+      if (entry.status === '??') {
+        if (pathMatchesTier(file, allowedOutputs)) {
+          assertNoSymlinkInRelativePath(realWt, file);
+          continue;
+        }
+        if (pathMatchesTier(file, study.config.mutable_paths)) {
+          assertNoSymlinkInRelativePath(realWt, file);
+          modifiedMutable.add(file);
+          continue;
+        }
+        throw new Error(`Untracked file outside allowed outputs and mutable_paths is forbidden: ${file}`);
+      }
+      if (!pathMatchesTier(file, study.config.mutable_paths)) {
+        throw new Error(`Modification outside mutable_paths is forbidden: ${file}`);
+      }
+      assertNoSymlinkInRelativePath(realWt, file);
+      modifiedMutable.add(file);
+    }
+  }
+
+  return { ok: true, immutable_digest: actualDigest, modified_mutable_files: [...modifiedMutable] };
 }
 
 /**
@@ -357,19 +450,26 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
     throw new Error('Autonomous run command must match the approved study command_template');
   }
   const evalCommand = input.eval_command ?? config.eval_command_template;
-  if (config.eval_command_template && (!evalCommand || !arraysEqual(evalCommand, config.eval_command_template))) {
-    throw new Error('Autonomous run eval_command must match the approved study eval_command_template');
+  if (config.eval_command_template) {
+    if (!evalCommand || !arraysEqual(evalCommand, config.eval_command_template)) {
+      throw new Error('Autonomous run eval_command must match the approved study eval_command_template');
+    }
+  } else if (input.eval_command !== undefined) {
+    throw new Error('Autonomous study does not approve an eval_command');
   }
   const timeoutSec = input.timeout_seconds ?? config.max_wall_time_sec;
   if (timeoutSec > config.max_wall_time_sec) {
     throw new Error(`Run timeout_seconds (${timeoutSec}s) exceeds study max_wall_time_sec (${config.max_wall_time_sec}s)`);
   }
 
+  const currentEpoch = study.protocol_epoch ?? 1;
   const parentId = input.parent_run_id ?? input.baseline_run_id ?? study.root_run_id ?? null;
   let baseRef = study.base_ref!;
   if (parentId) {
     const parent = store.run(parentId);
-    if (parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+    // Only branch from parent's worktree if it belongs to the same protocol_epoch;
+    // after an unlock bump, branch from the updated study.base_ref so immutable_paths match!
+    if ((parent.protocol_epoch ?? 1) === currentEpoch && parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
       baseRef = parent.worktree_branch;
     }
   }
@@ -398,7 +498,7 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
     parent_run_id: parentId,
     worktree_branch: null,
     worktree_path: null,
-    protocol_epoch: study.protocol_epoch ?? 1,
+    protocol_epoch: currentEpoch,
     diff_stats: null,
     mlflow: null,
     mlflow_error: null,
@@ -409,22 +509,36 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
     symlinkCaches: config.symlink_caches,
   });
 
-  draftRun.worktree_branch = wt.branch;
-  draftRun.worktree_path = relative(store.root, wt.worktreePath);
-  draftRun.provenance = provenance(wt.worktreePath, spec);
-  draftRun.approval_digest = executionDigest(spec, draftRun.provenance);
+  try {
+    // Verify worktree starts with valid immutable digest matching current epoch.
+    const actualDigest = computeImmutableDigest(wt.worktreePath, config.immutable_paths);
+    if (actualDigest !== config.immutable_digest) {
+      throw new Error(`New worktree immutable_digest mismatch (expected ${config.immutable_digest.slice(0, 12)}, got ${actualDigest.slice(0, 12)})`);
+    }
+    draftRun.worktree_branch = wt.branch;
+    draftRun.worktree_path = relative(store.root, wt.worktreePath);
+    draftRun.provenance = provenance(wt.worktreePath, spec);
+    draftRun.approval_digest = executionDigest(spec, draftRun.provenance);
 
-  store.transaction(() => {
-    store.put('runs', draftRun);
-    store.event('run.proposed', draftRun.id, draftRun);
-    store.event('run.approved', draftRun.id, {
-      digest: draftRun.approval_digest,
-      author: 'autonomous_study',
-      study_approval_digest: config.approval_digest,
+    store.transaction(() => {
+      // Re-check caps and study state atomically under BEGIN IMMEDIATE to prevent concurrent max_runs races.
+      const freshStudy = store.study(studyId);
+      assertAutonomousStudyReady(store, freshStudy, { checkNewRunCap: true });
+      assertAutonomousRunMatchesStudy(freshStudy, draftRun);
+      store.put('runs', draftRun);
+      store.event('run.proposed', draftRun.id, draftRun);
+      store.event('run.approved', draftRun.id, {
+        digest: draftRun.approval_digest,
+        author: 'autonomous_study',
+        study_approval_digest: freshStudy.config!.approval_digest,
+      });
     });
-  });
 
-  return draftRun;
+    return draftRun;
+  } catch (error) {
+    removeRunWorktree(store.root, wt.worktreePath, wt.branch);
+    throw error;
+  }
 }
 
 /**
@@ -439,9 +553,10 @@ export function proposeStudyUnlock(
   proposedBy = 'agent',
 ): Study {
   if (!reason?.trim()) throw new Error('Unlock proposal requires a non-empty --reason');
-  const resolvedPatch = resolve(store.root, patchPath);
-  if (!existsSync(resolvedPatch) || !statSync(resolvedPatch).isFile()) {
-    throw new Error(`Patch file not found: ${patchPath}`);
+  const resolvedPatch = projectPath(store.root, patchPath);
+  const st = lstatSafe(resolvedPatch);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Patch file must be a regular project-local file: ${patchPath}`);
   }
   const bytes = readFileSync(resolvedPatch);
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMMUTABLE_FILE_BYTES) {
@@ -481,7 +596,7 @@ export function proposeStudyUnlock(
 
 /**
  * Escape hatch step 2: human approves the pending unlock patch.
- * Applies patch to study.base_ref, bumps protocol_epoch & immutable_digest,
+ * Applies patch to study.base_ref (with rollback on error), bumps protocol_epoch & immutable_digest,
  * and marks pre-fix vs post-fix runs not_directly_comparable.
  * Never resets eval_peeks!
  */
@@ -507,6 +622,10 @@ export function approveStudyUnlock(store: Store, studyId: string): {
     throw new Error('Unlock patch integrity check failed');
   }
 
+  const oldBaseSha = execFileSync('git', ['rev-parse', study.base_ref], {
+    cwd: store.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+
   // Apply patch cleanly onto study.base_ref using a temporary worktree so user's main checkout is untouched.
   const tempWt = join(store.state, 'worktrees', `unlock-${proposal.id}`);
   mkdirSync(join(store.state, 'worktrees'), { recursive: true, mode: 0o700 });
@@ -525,38 +644,47 @@ export function approveStudyUnlock(store: Store, studyId: string): {
     }
   }
 
-  const oldEpoch = study.protocol_epoch ?? 1;
-  const newEpoch = oldEpoch + 1;
-  const oldDigest = study.config.immutable_digest;
-  const newDigest = computeImmutableDigestFromRef(store.root, study.base_ref, study.config.immutable_paths);
+  try {
+    const oldEpoch = study.protocol_epoch ?? 1;
+    const newEpoch = oldEpoch + 1;
+    const oldDigest = study.config.immutable_digest;
+    const newDigest = computeImmutableDigestFromRef(store.root, study.base_ref, study.config.immutable_paths);
 
-  const updated = store.transaction(() => {
-    const current = store.study(studyId);
-    current.protocol_epoch = newEpoch;
-    current.config!.immutable_digest = newDigest;
-    current.config!.approved_at = now();
-    current.config!.approval_digest = studyApprovalDigest(current);
-    current.pending_unlock = null;
-    current.status = 'active';
-    store.put('studies', current);
-    store.event('study.unlock_approved', current.id, {
-      unlock_id: proposal.id,
-      reason: proposal.reason,
+    const updated = store.transaction(() => {
+      const current = store.study(studyId);
+      if (current.status !== 'paused_awaiting_approval' || current.pending_unlock?.id !== proposal.id) {
+        throw new Error('Pending unlock state changed concurrently before approval commit');
+      }
+      current.protocol_epoch = newEpoch;
+      current.config!.immutable_digest = newDigest;
+      current.config!.approved_at = now();
+      current.config!.approval_digest = studyApprovalDigest(current);
+      current.pending_unlock = null;
+      current.status = 'active';
+      store.put('studies', current);
+      store.event('study.unlock_approved', current.id, {
+        unlock_id: proposal.id,
+        reason: proposal.reason,
+        old_epoch: oldEpoch,
+        new_epoch: newEpoch,
+        old_immutable_digest: oldDigest,
+        new_immutable_digest: newDigest,
+      });
+      return current;
+    });
+
+    return {
+      study: updated,
       old_epoch: oldEpoch,
       new_epoch: newEpoch,
       old_immutable_digest: oldDigest,
       new_immutable_digest: newDigest,
-    });
-    return current;
-  });
-
-  return {
-    study: updated,
-    old_epoch: oldEpoch,
-    new_epoch: newEpoch,
-    old_immutable_digest: oldDigest,
-    new_immutable_digest: newDigest,
-  };
+    };
+  } catch (error) {
+    // Rollback study.base_ref so git and ledger.db never diverge on failure.
+    try { execFileSync('git', ['branch', '-f', study.base_ref, oldBaseSha], { cwd: store.root, stdio: ['ignore', 'pipe', 'pipe'] }); } catch { /* Best-effort rollback. */ }
+    throw error;
+  }
 }
 
 export function rejectStudyUnlock(store: Store, studyId: string, reason = 'Rejected by user'): Study {
@@ -596,6 +724,7 @@ export function evaluatePromotionGate(
   baselineRunIds?: string[],
 ): PromotionGateResult {
   const study = store.study(studyId);
+  const currentEpoch = study.protocol_epoch ?? 1;
   const requiredSeeds = Math.max(1, study.config?.promote_after_seeds ?? 1);
   const uniqueCandIds = [...new Set(candidateRunIds)];
   const reasons: string[] = [];
@@ -609,14 +738,20 @@ export function evaluatePromotionGate(
     if (run.study_id !== studyId) reasons.push(`Run ${run.id} does not belong to study ${studyId}`);
     if (run.status !== 'completed') reasons.push(`Run ${run.id} is not completed (${run.status})`);
     if (run.ingestion !== 'complete') reasons.push(`Run ${run.id} metrics are not ingested (${run.ingestion})`);
+    if ((run.protocol_epoch ?? 1) !== currentEpoch) {
+      reasons.push(`Run ${run.id} protocol_epoch (${run.protocol_epoch ?? 1}) does not match current study epoch (${currentEpoch})`);
+    }
   }
 
-  const epochs = new Set(candidates.map(r => r.protocol_epoch ?? 1));
-  if (epochs.size > 1) reasons.push('Candidate runs span multiple protocol_epoch values');
-
-  const sourceDigests = new Set(candidates.map(r => r.provenance?.source_digest).filter(Boolean));
-  if (sourceDigests.size > 1) {
-    reasons.push('Candidate runs have different source_digest values; multi-seed confirmation requires identical code/config');
+  if (candidates.length > 1) {
+    if (candidates.some(r => !r.provenance?.source_digest)) {
+      reasons.push('All candidate runs require non-null source_digest for multi-seed confirmation');
+    } else {
+      const sourceDigests = new Set(candidates.map(r => r.provenance!.source_digest));
+      if (sourceDigests.size > 1) {
+        reasons.push('Candidate runs have different source_digest values; multi-seed confirmation requires identical code/config');
+      }
+    }
   }
 
   const seeds = candidates.map(r => r.spec.seed).filter((s): s is number => typeof s === 'number');
@@ -631,17 +766,21 @@ export function evaluatePromotionGate(
 
   let delta: number | null = null;
   if (reasons.length === 0 && baseIds.length > 0) {
-    const cmp = compareRunsStatistical(store, baseIds, uniqueCandIds);
-    if (cmp.compatibility !== 'comparable') {
-      reasons.push(`Not directly comparable to baseline: ${cmp.reasons.join('; ')}`);
-    } else if (cmp.delta === null) {
-      reasons.push('Unable to compute metric delta against baseline');
-    } else {
-      delta = cmp.delta;
-      const improved = cmp.direction === 'maximize' ? cmp.delta > 0 : cmp.delta < 0;
-      if (!improved) {
-        reasons.push(`Candidate mean (${cmp.candidate_mean}) did not improve over baseline mean (${cmp.baseline_mean})`);
+    try {
+      const cmp = compareRunsStatistical(store, baseIds, uniqueCandIds);
+      if (cmp.compatibility !== 'comparable') {
+        reasons.push(`Not directly comparable to baseline: ${cmp.reasons.join('; ')}`);
+      } else if (cmp.delta === null) {
+        reasons.push('Unable to compute metric delta against baseline');
+      } else {
+        delta = cmp.delta;
+        const improved = cmp.direction === 'maximize' ? cmp.delta > 0 : cmp.delta < 0;
+        if (!improved) {
+          reasons.push(`Candidate mean (${cmp.candidate_mean}) did not improve over baseline mean (${cmp.baseline_mean})`);
+        }
       }
+    } catch (error) {
+      reasons.push(error instanceof Error ? error.message : String(error));
     }
   }
 

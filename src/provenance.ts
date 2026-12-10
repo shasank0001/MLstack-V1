@@ -62,6 +62,12 @@ export function validateSpec(value: unknown): RunSpec {
   if (!protocol || ['dataset', 'split', 'evaluation'].some(k => protocol[k] !== null && typeof protocol[k] !== 'string')) throw new Error('protocol requires dataset, split, evaluation (strings or explicit null)');
   if (typeof s.timeout_seconds !== 'number' || !Number.isInteger(s.timeout_seconds) || s.timeout_seconds < 1 || s.timeout_seconds > 604800) throw new Error('timeout_seconds must be an integer between 1 and 604800');
   for (const key of ['metrics_file', 'baseline_run_id', 'parent_run_id', 'split_digest']) if (s[key] !== undefined && (typeof s[key] !== 'string' || !s[key])) throw new Error(`${key} must be a nonempty string`);
+  if (s.metrics_file !== undefined) {
+    const mf = s.metrics_file as string;
+    if (mf.includes('\0') || isAbsolute(mf) || mf.includes('\\') || mf.split('/').some(p => !p || p === '.' || p === '..') || mf.split('/')[0] === '.mlstack') {
+      throw new Error('metrics_file must be a canonical project-relative path outside .mlstack');
+    }
+  }
   if (s.split_role !== undefined && !['validation', 'holdout', 'test'].includes(s.split_role as string)) throw new Error('split_role must be validation, holdout, or test');
   if (s.eval_command !== undefined && (!Array.isArray(s.eval_command) || !s.eval_command.length || s.eval_command.some(x => typeof x !== 'string' || !x || x.includes('\0')))) throw new Error('eval_command must be a nonempty array of strings, with no NUL characters');
   if (s.source_files !== undefined && (!Array.isArray(s.source_files) || !s.source_files.length || s.source_files.some(x => typeof x !== 'string' || !x))) throw new Error('source_files must be a nonempty string array');

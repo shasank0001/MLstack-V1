@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, realpathSync, existsSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { exportLegacyResearchFromRecords } from './research.js';
@@ -47,110 +47,145 @@ export function evalSplitKey(datasetVersion: string, splitDigest: string, splitR
   return createHash('sha256').update(JSON.stringify([datasetVersion, splitDigest, splitRole])).digest('hex');
 }
 
+function assertNotSymlink(filePath: string, label: string): void {
+  if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
+    throw new Error(`${label} must be a regular file, not a symlink`);
+  }
+}
+
 function migrateLegacyStateToLedger(root: string, stateDir: string, legacyPath: string, ledgerPath: string): void {
-  const legacy = new DatabaseSync(legacyPath, { readOnly: true });
-  let exportedCount = 0;
-  try {
-    const versionRow = legacy.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined;
-    if (versionRow && versionRow.value !== '1') {
-      throw new Error(`Unsupported legacy state schema version ${versionRow.value}`);
-    }
-    const memTable = legacy.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memories'").get() as { name: string } | undefined;
-    const memories: Memory[] = memTable
-      ? (legacy.prepare('SELECT data FROM memories ORDER BY rowid').all() as { data: string }[]).map(row => JSON.parse(row.data) as Memory)
-      : [];
-    // Always run one-time export-research before dropping legacy memories/memory_fts tables.
-    if (memories.length > 0) {
-      exportLegacyResearchFromRecords(root, stateDir, memories);
-      exportedCount = memories.length;
-    }
-
-    const ledger = new DatabaseSync(ledgerPath);
+  const lockPath = join(stateDir, '.ledger-migrate.lock');
+  let lockFd: number | null = null;
+  const deadline = Date.now() + 10000;
+  while (lockFd === null) {
+    if (existsSync(ledgerPath)) return; // Another process completed migration.
     try {
-      ledger.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
-      ledger.exec(SCHEMA_V2);
-      ledger.exec('BEGIN IMMEDIATE');
-      try {
-        const metaRows = legacy.prepare('SELECT key, value FROM meta').all() as { key: string; value: string }[];
-        for (const row of metaRows) {
-          if (row.key === 'schema_version') continue;
-          ledger.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(row.key, row.value);
-        }
-        ledger.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')").run();
-
-        const studyRows = legacy.prepare('SELECT id, data FROM studies ORDER BY rowid').all() as { id: string; data: string }[];
-        for (const row of studyRows) {
-          const study = JSON.parse(row.data) as Study;
-          const normalized: Study = {
-            mode: 'interactive',
-            status: 'active',
-            protocol_epoch: 1,
-            base_ref: null,
-            root_run_id: null,
-            config: null,
-            pending_unlock: null,
-            ...study,
-          };
-          ledger.prepare('INSERT INTO studies(id, data) VALUES (?, ?)').run(row.id, JSON.stringify(normalized));
-        }
-
-        const runRows = legacy.prepare('SELECT id, data FROM runs ORDER BY rowid').all() as { id: string; data: string }[];
-        for (const row of runRows) {
-          const run = JSON.parse(row.data) as Run;
-          const normalized: Run = {
-            parent_run_id: run.parent_run_id ?? run.spec.baseline_run_id ?? null,
-            worktree_branch: run.worktree_branch ?? null,
-            protocol_epoch: run.protocol_epoch ?? 1,
-            ...run,
-          };
-          ledger.prepare('INSERT INTO runs(id, data) VALUES (?, ?)').run(row.id, JSON.stringify(normalized));
-        }
-
-        const jobRows = legacy.prepare('SELECT id, run_id, data FROM jobs ORDER BY rowid').all() as { id: string; run_id: string; data: string }[];
-        for (const row of jobRows) {
-          ledger.prepare('INSERT INTO jobs(id, run_id, data) VALUES (?, ?, ?)').run(row.id, row.run_id, row.data);
-        }
-
-        const compRows = legacy.prepare('SELECT id, data FROM comparisons ORDER BY rowid').all() as { id: string; data: string }[];
-        for (const row of compRows) {
-          ledger.prepare('INSERT INTO comparisons(id, data) VALUES (?, ?)').run(row.id, row.data);
-        }
-
-        const eventRows = legacy.prepare('SELECT id, type, aggregate_id, payload, created_at FROM events ORDER BY seq').all() as {
-          id: string; type: string; aggregate_id: string; payload: string; created_at: string;
-        }[];
-        for (const row of eventRows) {
-          ledger.prepare('INSERT INTO events(id, type, aggregate_id, payload, created_at) VALUES (?, ?, ?, ?, ?)')
-            .run(row.id, row.type, row.aggregate_id, row.payload, row.created_at);
-        }
-
-        ledger.prepare('INSERT INTO events(id, type, aggregate_id, payload, created_at) VALUES (?, ?, ?, ?, ?)')
-          .run(id('evt'), 'ledger.migrated', 'ledger', JSON.stringify({
-            from: 'state.sqlite',
-            to: 'ledger.db',
-            schema_version: 2,
-            legacy_memories_exported: exportedCount,
-          }), now());
-
-        ledger.exec('COMMIT');
-      } catch (error) {
-        ledger.exec('ROLLBACK');
-        throw error;
-      }
+      lockFd = openSync(lockPath, 'wx', 0o600);
     } catch (error) {
-      ledger.close();
-      for (const suffix of ['', '-wal', '-shm']) rmSync(`${ledgerPath}${suffix}`, { force: true });
-      throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
-    ledger.close();
-  } finally {
-    legacy.close();
   }
 
-  // Preserve backup of v0.5 state.sqlite so migration does not re-trigger and data is never silently lost.
-  const backupPath = join(stateDir, 'state.sqlite.v05.bak');
-  renameSync(legacyPath, backupPath);
-  for (const suffix of ['-wal', '-shm']) rmSync(`${legacyPath}${suffix}`, { force: true });
+  const tempLedger = join(stateDir, `.ledger-migrate-${randomUUID()}.db`);
+  try {
+    if (existsSync(ledgerPath) || !existsSync(legacyPath)) return;
+    assertNotSymlink(legacyPath, '.mlstack/state.sqlite');
+
+    // Checkpoint any uncheckpointed v0.5 WAL frames into state.sqlite before reading & backing up.
+    const legacy = new DatabaseSync(legacyPath);
+    let exportedCount = 0;
+    try {
+      legacy.exec('PRAGMA busy_timeout=10000; PRAGMA wal_checkpoint(TRUNCATE);');
+      const versionRow = legacy.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined;
+      if (versionRow && versionRow.value !== '1') {
+        throw new Error(`Unsupported legacy state schema version ${versionRow.value}`);
+      }
+      const memTable = legacy.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memories'").get() as { name: string } | undefined;
+      const memories: Memory[] = memTable
+        ? (legacy.prepare('SELECT data FROM memories ORDER BY rowid').all() as { data: string }[]).map(row => JSON.parse(row.data) as Memory)
+        : [];
+      // Always run one-time export-research before dropping legacy memories/memory_fts tables.
+      if (memories.length > 0) {
+        exportLegacyResearchFromRecords(root, stateDir, memories);
+        exportedCount = memories.length;
+      }
+
+      const ledger = new DatabaseSync(tempLedger);
+      try {
+        ledger.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;');
+        ledger.exec(SCHEMA_V2);
+        ledger.exec('BEGIN IMMEDIATE');
+        try {
+          const metaRows = legacy.prepare('SELECT key, value FROM meta').all() as { key: string; value: string }[];
+          for (const row of metaRows) {
+            if (row.key === 'schema_version') continue;
+            ledger.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(row.key, row.value);
+          }
+          ledger.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')").run();
+
+          const studyRows = legacy.prepare('SELECT id, data FROM studies ORDER BY rowid').all() as { id: string; data: string }[];
+          for (const row of studyRows) {
+            const study = JSON.parse(row.data) as Study;
+            const normalized: Study = {
+              mode: 'interactive',
+              status: 'active',
+              protocol_epoch: 1,
+              base_ref: null,
+              root_run_id: null,
+              config: null,
+              pending_unlock: null,
+              ...study,
+            };
+            ledger.prepare('INSERT INTO studies(id, data) VALUES (?, ?)').run(row.id, JSON.stringify(normalized));
+          }
+
+          const runRows = legacy.prepare('SELECT id, data FROM runs ORDER BY rowid').all() as { id: string; data: string }[];
+          for (const row of runRows) {
+            const run = JSON.parse(row.data) as Run;
+            const normalized: Run = {
+              parent_run_id: run.parent_run_id ?? run.spec.baseline_run_id ?? null,
+              worktree_branch: run.worktree_branch ?? null,
+              protocol_epoch: run.protocol_epoch ?? 1,
+              ...run,
+            };
+            ledger.prepare('INSERT INTO runs(id, data) VALUES (?, ?)').run(row.id, JSON.stringify(normalized));
+          }
+
+          const jobRows = legacy.prepare('SELECT id, run_id, data FROM jobs ORDER BY rowid').all() as { id: string; run_id: string; data: string }[];
+          for (const row of jobRows) {
+            ledger.prepare('INSERT INTO jobs(id, run_id, data) VALUES (?, ?, ?)').run(row.id, row.run_id, row.data);
+          }
+
+          const compRows = legacy.prepare('SELECT id, data FROM comparisons ORDER BY rowid').all() as { id: string; data: string }[];
+          for (const row of compRows) {
+            ledger.prepare('INSERT INTO comparisons(id, data) VALUES (?, ?)').run(row.id, row.data);
+          }
+
+          const eventRows = legacy.prepare('SELECT id, type, aggregate_id, payload, created_at FROM events ORDER BY seq').all() as {
+            id: string; type: string; aggregate_id: string; payload: string; created_at: string;
+          }[];
+          for (const row of eventRows) {
+            ledger.prepare('INSERT INTO events(id, type, aggregate_id, payload, created_at) VALUES (?, ?, ?, ?, ?)')
+              .run(row.id, row.type, row.aggregate_id, row.payload, row.created_at);
+          }
+
+          ledger.prepare('INSERT INTO events(id, type, aggregate_id, payload, created_at) VALUES (?, ?, ?, ?, ?)')
+            .run(id('evt'), 'ledger.migrated', 'ledger', JSON.stringify({
+              from: 'state.sqlite',
+              to: 'ledger.db',
+              schema_version: 2,
+              legacy_memories_exported: exportedCount,
+            }), now());
+
+          ledger.exec('COMMIT');
+        } catch (error) {
+          ledger.exec('ROLLBACK');
+          throw error;
+        }
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      legacy.close();
+    }
+
+    // Atomically publish ledger.db, then archive checkpointed state.sqlite to state.sqlite.v05.bak.
+    if (!existsSync(ledgerPath)) {
+      renameSync(tempLedger, ledgerPath);
+    }
+    const backupPath = join(stateDir, 'state.sqlite.v05.bak');
+    if (existsSync(legacyPath)) {
+      renameSync(legacyPath, backupPath);
+      for (const suffix of ['-wal', '-shm']) rmSync(`${legacyPath}${suffix}`, { force: true });
+    }
+  } catch (error) {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${tempLedger}${suffix}`, { force: true });
+    throw error;
+  } finally {
+    if (lockFd !== null) closeSync(lockFd);
+    rmSync(lockPath, { force: true });
+  }
 }
 
 export class Store {
@@ -174,6 +209,7 @@ export class Store {
       if (!existsSync(this.dbPath)) {
         throw new Error('MLStack ledger not found (.mlstack/ledger.db). Initialize the project first.');
       }
+      assertNotSymlink(this.dbPath, '.mlstack/ledger.db');
       this.db = new DatabaseSync(this.dbPath, { readOnly: true });
       this.db.exec('PRAGMA busy_timeout=10000;');
       const version = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined;
@@ -192,12 +228,14 @@ export class Store {
 
     mkdirSync(this.state, { recursive: true, mode: 0o700 });
     if (realpathSync(this.state) !== this.state) throw new Error('.mlstack must be a real project-local directory, not a symlink');
+    assertNotSymlink(this.dbPath, '.mlstack/ledger.db');
 
     const legacyPath = join(this.state, 'state.sqlite');
     if (!existsSync(this.dbPath) && existsSync(legacyPath)) {
       migrateLegacyStateToLedger(this.root, this.state, legacyPath, this.dbPath);
     }
 
+    assertNotSymlink(this.dbPath, '.mlstack/ledger.db');
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
     this.db.exec(SCHEMA_V2);
