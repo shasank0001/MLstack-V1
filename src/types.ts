@@ -19,6 +19,52 @@ export interface Provenance {
   source_digest: string; files: string[]; git_commit: string | null; git_dirty: boolean | null;
   platform: string; captured_at: string;
 }
+export interface WatchdogConfig {
+  heartbeat_interval_ms?: number;       // 2000-5000ms default 2500ms
+  startup_grace_sec?: number;           // default 60s before GPU/CPU idle checks
+  idle_window_sec?: number;             // default 180s (180-300s) sustained idle window
+  nan_inf_enabled?: boolean;            // default true
+  oom_enabled?: boolean;                // default true
+  divergence_enabled?: boolean;         // default true
+  flatline_steps?: number;              // default 12 consecutive flat steps
+  enable_baseline_pruning?: boolean;    // opt-in 25% baseline pruning (default false)
+  prune_after_fraction?: number;        // default 0.25
+  prune_margin_fraction?: number;       // default 0.25
+}
+export interface WatchdogTrigger {
+  tier: 1 | 2;
+  code: 'nan_inf' | 'cuda_oom' | 'gpu_cpu_idle' | 'wall_time' | 'divergence' | 'flatline' | 'study_wall_time' | 'baseline_pruned';
+  reason: string;
+  triggered_at: string;
+  evidence?: Record<string, unknown>;
+}
+export interface TelemetrySummary {
+  samples: number;
+  peak_vram_mib: number | null;
+  total_vram_mib: number | null;
+  mean_gpu_util_pct: number | null;
+  last_gpu_util_pct: number | null;
+  steps_per_sec: number | null;
+  wall_time_sec: number | null;
+  captured_at: string;
+}
+export interface RunDiagnostics {
+  schema_version: 1;
+  run_id: string;
+  generated_at: string;
+  loss_metric: string | null;
+  loss_slope_overall: number | null;
+  loss_slope_early: number | null;
+  loss_slope_late: number | null;
+  train_val_gap: number | null;
+  total_steps: number;
+  steps_per_sec: number | null;
+  wall_time_sec: number | null;
+  peak_vram_mib: number | null;
+  mean_gpu_util_pct: number | null;
+  watchdog_trigger: WatchdogTrigger | null;
+  flags: string[];
+}
 export interface AutonomousStudyConfig {
   command_template: string[];
   eval_command_template?: string[];
@@ -30,6 +76,9 @@ export interface AutonomousStudyConfig {
   max_runs: number;
   max_wall_time_sec: number;
   max_total_wall_time_sec: number;
+  promote_after_seeds?: number;
+  keep_top_k?: number;
+  watchdogs?: WatchdogConfig;
   approved_at: string | null;
   approval_digest: string | null;
 }
@@ -66,11 +115,13 @@ export interface Run {
   worktree_path?: string | null;
   protocol_epoch?: number;
   diff_stats?: DiffStats | null;
+  diagnostics?: RunDiagnostics | null;
   metrics_evidence?: EvidenceRef;
   capture?: ArtifactCapture;
   capture_error?: string | null;
   import_source?: { uri: string; run_id: string; captured_at: string; previous_snapshot_id?: string; artifact_uri?: string };
   mlflow: { uri: string; run_id: string } | null; mlflow_error: string | null;
+  sink_status?: Record<string, { status: 'pending' | 'synced' | 'error'; updated_at: string; error?: string | null }>;
 }
 export interface EvalPeek {
   split_key: string;
@@ -87,6 +138,8 @@ export interface Job {
   id: string; run_id: string; status: JobStatus; worker: ProcessIdentity | null; child: ProcessIdentity | null;
   created_at: string; started_at: string | null; finished_at: string | null; heartbeat_at: string | null;
   exit_code: number | null; signal: string | null; reason: string | null; cancel_requested: boolean;
+  telemetry?: TelemetrySummary | null;
+  watchdog_trigger?: WatchdogTrigger | null;
 }
 export interface MetricPoint { name: string; value: number; step: number; timestamp?: number; }
 export interface MetricsDocument { schema_version: 1; metrics: MetricPoint[]; }

@@ -1,0 +1,362 @@
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { now } from './store.js';
+import type { MetricPoint, TelemetrySummary, WatchdogConfig, WatchdogTrigger } from './types.js';
+
+export interface GpuSample {
+  gpu_util_pct: number;
+  vram_used_mib: number;
+  vram_total_mib: number;
+}
+
+export function sampleGpuTelemetry(timeoutMs = 800): GpuSample | null {
+  try {
+    const out = execFileSync(
+      'nvidia-smi',
+      ['--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 16 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+    if (!out) return null;
+    let maxUtil = 0;
+    let totalUsed = 0;
+    let totalCap = 0;
+    for (const line of out.split('\n').filter(Boolean)) {
+      const [u, used, cap] = line.split(',').map(s => Number(s.trim()));
+      if (Number.isFinite(u)) maxUtil = Math.max(maxUtil, u!);
+      if (Number.isFinite(used)) totalUsed += used!;
+      if (Number.isFinite(cap)) totalCap += cap!;
+    }
+    return { gpu_util_pct: maxUtil, vram_used_mib: totalUsed, vram_total_mib: totalCap };
+  } catch {
+    return null;
+  }
+}
+
+/** Read process utime + stime ticks from /proc/<pid>/stat for stall detection. */
+export function readProcessCpuTicks(pid: number): number | null {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/);
+    const utime = Number(fields[11]);
+    const stime = Number(fields[12]);
+    if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+    return utime + stime;
+  } catch {
+    return null;
+  }
+}
+
+export function readOutputBytes(paths: string[]): number {
+  let total = 0;
+  for (const p of paths) {
+    try {
+      if (existsSync(p)) total += statSync(p).size;
+    } catch { /* Ignore transient file errors. */ }
+  }
+  return total;
+}
+
+export function computeStepsPerSec(points: MetricPoint[], fallbackWallSec: number | null): number | null {
+  if (points.length < 2) return null;
+  const byStep = [...points].sort((a, b) => a.step - b.step);
+  const first = byStep[0]!;
+  const last = byStep.at(-1)!;
+  const stepSpan = last.step - first.step;
+  if (stepSpan <= 0) return null;
+  if (first.timestamp !== undefined && last.timestamp !== undefined && last.timestamp > first.timestamp) {
+    const sec = (last.timestamp - first.timestamp) / 1000;
+    return sec > 0 ? Math.round((stepSpan / sec) * 1000) / 1000 : null;
+  }
+  if (fallbackWallSec && fallbackWallSec > 0) {
+    return Math.round((stepSpan / fallbackWallSec) * 1000) / 1000;
+  }
+  return null;
+}
+
+export class TelemetryCollector {
+  private samples = 0;
+  private utilSum = 0;
+  private peakVram: number | null = null;
+  private totalVram: number | null = null;
+  private lastUtil: number | null = null;
+
+  record(sample: GpuSample | null): void {
+    if (!sample) return;
+    this.samples += 1;
+    this.utilSum += sample.gpu_util_pct;
+    this.lastUtil = sample.gpu_util_pct;
+    this.peakVram = this.peakVram === null ? sample.vram_used_mib : Math.max(this.peakVram, sample.vram_used_mib);
+    this.totalVram = sample.vram_total_mib;
+  }
+
+  summary(points: MetricPoint[], wallTimeSec: number): TelemetrySummary {
+    return {
+      samples: this.samples,
+      peak_vram_mib: this.peakVram,
+      total_vram_mib: this.totalVram,
+      mean_gpu_util_pct: this.samples > 0 ? Math.round((this.utilSum / this.samples) * 10) / 10 : null,
+      last_gpu_util_pct: this.lastUtil,
+      steps_per_sec: computeStepsPerSec(points, wallTimeSec),
+      wall_time_sec: Math.round(wallTimeSec * 100) / 100,
+      captured_at: now(),
+    };
+  }
+}
+
+export interface IdleTrackerState {
+  lastActiveAtMs: number;
+  lastCpuTicks: number | null;
+  lastOutputBytes: number;
+  seenStepOne: boolean;
+}
+
+export function createIdleTracker(startMs: number): IdleTrackerState {
+  return { lastActiveAtMs: startMs, lastCpuTicks: null, lastOutputBytes: 0, seenStepOne: false };
+}
+
+export interface Tier1Input {
+  elapsedSec: number;
+  timeoutSec: number;
+  nowMs: number;
+  logTail: string;
+  rawMetricsJsonl: string;
+  gpuSample: GpuSample | null;
+  cpuTicks: number | null;
+  outputBytes: number;
+  hasStepOne: boolean;
+  idle: IdleTrackerState;
+  config?: WatchdogConfig;
+}
+
+const OOM_PATTERNS = [
+  /CUDA out of memory/i,
+  /torch\.OutOfMemoryError/i,
+  /OutOfMemoryError:\s*CUDA/i,
+  /CUDNN_STATUS_ALLOC_FAILED/i,
+  /HIP out of memory/i,
+];
+
+const NAN_INF_LOG_PATTERNS = [
+  /\b(?:train_)?loss\s*[=:]\s*(?:nan|inf|-inf)\b/i,
+  /Metric\s+['"][^'"]+['"]\s+at step\s+\d+\s+is not finite/i,
+];
+
+/** Tier 1 process-local watchdogs: OOM, NaN/Inf, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time. */
+export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | null {
+  const cfg = input.config ?? {};
+  const oomEnabled = cfg.oom_enabled ?? true;
+  const nanInfEnabled = cfg.nan_inf_enabled ?? true;
+  const startupGraceSec = cfg.startup_grace_sec ?? 60;
+  const idleWindowSec = cfg.idle_window_sec ?? 180;
+
+  // 1. Per-run wall-time limit
+  if (input.elapsedSec >= input.timeoutSec) {
+    return {
+      tier: 1,
+      code: 'wall_time',
+      reason: `Approved wall-time limit reached (${Math.round(input.elapsedSec)}s >= ${input.timeoutSec}s)`,
+      triggered_at: now(),
+      evidence: { elapsed_sec: Math.round(input.elapsedSec), timeout_sec: input.timeoutSec },
+    };
+  }
+
+  // 2. CUDA OOM detection
+  if (oomEnabled && input.logTail) {
+    for (const re of OOM_PATTERNS) {
+      const m = input.logTail.match(re);
+      if (m) {
+        return {
+          tier: 1,
+          code: 'cuda_oom',
+          reason: `CUDA OOM detected in process logs: ${m[0]}`,
+          triggered_at: now(),
+          evidence: { match: m[0] },
+        };
+      }
+    }
+  }
+
+  // 3. NaN / Inf loss detection (in raw metrics.jsonl or logs)
+  if (nanInfEnabled) {
+    if (input.rawMetricsJsonl) {
+      for (const line of input.rawMetricsJsonl.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (/"value"\s*:\s*(?:null|NaN|Infinity|-Infinity|"NaN"|"Infinity"|"-Infinity")/i.test(trimmed)) {
+          return {
+            tier: 1,
+            code: 'nan_inf',
+            reason: 'Non-finite (NaN/Inf) metric detected in metrics.jsonl',
+            triggered_at: now(),
+            evidence: { line: trimmed.slice(0, 200) },
+          };
+        }
+      }
+    }
+    if (input.logTail) {
+      for (const re of NAN_INF_LOG_PATTERNS) {
+        const m = input.logTail.match(re);
+        if (m) {
+          return {
+            tier: 1,
+            code: 'nan_inf',
+            reason: `NaN/Inf loss detected in process logs: ${m[0]}`,
+            triggered_at: now(),
+            evidence: { match: m[0] },
+          };
+        }
+      }
+    }
+  }
+
+  // 4. Sustained GPU + CPU/stdout idle with startup grace
+  if (input.hasStepOne) input.idle.seenStepOne = true;
+  const cpuAdvanced = input.cpuTicks !== null && input.idle.lastCpuTicks !== null && input.cpuTicks > input.idle.lastCpuTicks;
+  const outputAdvanced = input.outputBytes > input.idle.lastOutputBytes;
+  const gpuActive = input.gpuSample !== null && input.gpuSample.gpu_util_pct > 2;
+
+  if (input.idle.lastCpuTicks === null && input.cpuTicks !== null) {
+    input.idle.lastCpuTicks = input.cpuTicks;
+    input.idle.lastActiveAtMs = input.nowMs;
+  } else if (cpuAdvanced || outputAdvanced || gpuActive) {
+    input.idle.lastActiveAtMs = input.nowMs;
+    if (input.cpuTicks !== null) input.idle.lastCpuTicks = input.cpuTicks;
+    input.idle.lastOutputBytes = Math.max(input.idle.lastOutputBytes, input.outputBytes);
+  }
+
+  const pastGrace = input.elapsedSec >= startupGraceSec || input.idle.seenStepOne;
+  const idleSec = (input.nowMs - input.idle.lastActiveAtMs) / 1000;
+  if (pastGrace && idleSec >= idleWindowSec) {
+    return {
+      tier: 1,
+      code: 'gpu_cpu_idle',
+      reason: `Sustained GPU+CPU/stdout stall detected for ${Math.round(idleSec)}s (threshold ${idleWindowSec}s)`,
+      triggered_at: now(),
+      evidence: {
+        idle_sec: Math.round(idleSec),
+        idle_window_sec: idleWindowSec,
+        gpu_util_pct: input.gpuSample?.gpu_util_pct ?? null,
+        output_bytes: input.outputBytes,
+      },
+    };
+  }
+
+  return null;
+}
+
+export interface Tier2Input {
+  points: MetricPoint[];
+  primaryMetric: string;
+  direction: 'maximize' | 'minimize';
+  baselinePoints?: MetricPoint[];
+  studyWallTimeSec?: number;
+  maxTotalWallTimeSec?: number;
+  config?: WatchdogConfig;
+}
+
+/** Tier 2 study watchdogs: divergence, flatlining, study wall-time cap, and opt-in 25% baseline pruning. */
+export function evaluateTier2Watchdogs(input: Tier2Input): WatchdogTrigger | null {
+  const cfg = input.config ?? {};
+
+  // 1. Study cumulative wall-time cap
+  if (input.studyWallTimeSec !== undefined && input.maxTotalWallTimeSec !== undefined &&
+      input.studyWallTimeSec >= input.maxTotalWallTimeSec) {
+    return {
+      tier: 2,
+      code: 'study_wall_time',
+      reason: `Study max_total_wall_time_sec cap reached (${Math.round(input.studyWallTimeSec)}s >= ${input.maxTotalWallTimeSec}s)`,
+      triggered_at: now(),
+      evidence: { study_wall_time_sec: input.studyWallTimeSec, max_total_wall_time_sec: input.maxTotalWallTimeSec },
+    };
+  }
+
+  // 2. Divergence detection on loss series
+  if (cfg.divergence_enabled ?? true) {
+    const lossSeries = input.points
+      .filter(p => p.name === 'train_loss' || p.name === 'loss' || (input.direction === 'minimize' && p.name === input.primaryMetric))
+      .sort((a, b) => a.step - b.step);
+    if (lossSeries.length >= 4) {
+      const initial = Math.abs(lossSeries[0]!.value);
+      const minLoss = Math.min(...lossSeries.slice(0, -3).map(p => Math.abs(p.value)));
+      const threshold = Math.max(initial * 5, minLoss * 10, 1e-6);
+      const tail3 = lossSeries.slice(-3);
+      if (tail3.every(p => p.value > threshold)) {
+        return {
+          tier: 2,
+          code: 'divergence',
+          reason: `Training loss diverged (last 3 values > ${threshold.toFixed(4)}: ${tail3.map(p => p.value).join(', ')})`,
+          triggered_at: now(),
+          evidence: { initial_loss: lossSeries[0]!.value, threshold, recent: tail3 },
+        };
+      }
+    }
+  }
+
+  // 3. Flatlining detection
+  const flatSteps = cfg.flatline_steps ?? 12;
+  if (flatSteps >= 4) {
+    const series = input.points
+      .filter(p => p.name === 'train_loss' || p.name === 'loss' || p.name === input.primaryMetric)
+      .sort((a, b) => a.step - b.step);
+    if (series.length >= flatSteps) {
+      const tail = series.slice(-flatSteps);
+      const vals = tail.map(p => p.value);
+      const span = Math.max(...vals) - Math.min(...vals);
+      if (span < 1e-9) {
+        return {
+          tier: 2,
+          code: 'flatline',
+          reason: `Metric flatlined at ${vals[0]} for ${flatSteps} consecutive steps`,
+          triggered_at: now(),
+          evidence: { metric: tail[0]!.name, value: vals[0], consecutive_steps: flatSteps },
+        };
+      }
+    }
+  }
+
+  // 4. Opt-in 25% baseline pruning (disabled by default!)
+  if (cfg.enable_baseline_pruning && input.baselinePoints && input.baselinePoints.length > 0) {
+    const frac = cfg.prune_after_fraction ?? 0.25;
+    const margin = cfg.prune_margin_fraction ?? 0.25;
+    const baseSeries = input.baselinePoints.filter(p => p.name === input.primaryMetric).sort((a, b) => a.step - b.step);
+    const curSeries = input.points.filter(p => p.name === input.primaryMetric).sort((a, b) => a.step - b.step);
+    if (baseSeries.length > 0 && curSeries.length > 0) {
+      const baseMaxStep = baseSeries.at(-1)!.step;
+      const curLatest = curSeries.at(-1)!;
+      if (baseMaxStep > 0 && curLatest.step >= baseMaxStep * frac) {
+        // Find baseline point closest to curLatest.step (or baseline final if only final exists).
+        const baseRef = baseSeries.find(p => p.step >= curLatest.step) ?? baseSeries.at(-1)!;
+        const baseVal = baseRef.value;
+        const curVal = curLatest.value;
+        const worse = input.direction === 'minimize'
+          ? curVal > baseVal * (1 + margin)
+          : curVal < baseVal * (1 - margin);
+        if (worse) {
+          return {
+            tier: 2,
+            code: 'baseline_pruned',
+            reason: `Opt-in baseline pruning: ${input.primaryMetric}=${curVal} at step ${curLatest.step} is >${Math.round(margin * 100)}% worse than baseline ${baseVal}`,
+            triggered_at: now(),
+            evidence: {
+              metric: input.primaryMetric,
+              step: curLatest.step,
+              current_value: curVal,
+              baseline_value: baseVal,
+              margin_fraction: margin,
+            },
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/** Append compact wakeup notification to `.mlstack/wakeups.jsonl` for Pi UI / external listeners. */
+export function appendWakeup(stateDir: string, entry: Record<string, unknown>): void {
+  try {
+    appendFileSync(join(stateDir, 'wakeups.jsonl'), JSON.stringify({ timestamp: now(), ...entry }) + '\n', { mode: 0o600 });
+  } catch { /* Best-effort wakeup logging. */ }
+}

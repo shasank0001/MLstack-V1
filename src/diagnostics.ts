@@ -1,0 +1,143 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Store, now } from './store.js';
+import { metricPoints, runDirectory } from './core.js';
+import { computeStepsPerSec } from './watchdogs.js';
+import type { MetricPoint, RunDiagnostics, TelemetrySummary } from './types.js';
+
+function linearSlope(points: MetricPoint[]): number | null {
+  if (points.length < 2) return null;
+  const n = points.length;
+  let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+  for (const p of points) {
+    sumX += p.step;
+    sumY += p.value;
+    sumXY += p.step * p.value;
+    sumXX += p.step * p.step;
+  }
+  const denom = n * sumXX - sumX * sumX;
+  if (Math.abs(denom) < 1e-12) return 0;
+  return Math.round(((n * sumXY - sumX * sumY) / denom) * 1e6) / 1e6;
+}
+
+/**
+ * Compute and persist automatic post-run `diagnostics.json` for a run:
+ * loss slopes (early / late / overall), train/val gap, step throughput, peak VRAM, and flags.
+ */
+export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagnostics {
+  const run = store.run(runId);
+  const job = store.jobFor(runId) ?? null;
+  const dir = runDirectory(store, runId);
+  mkdirSync(dir, { recursive: true });
+
+  let points: MetricPoint[] = [];
+  if (run.ingestion === 'complete') {
+    try { points = metricPoints(store, run); } catch { points = []; }
+  }
+
+  // Load telemetry from job or telemetry.json
+  let telemetry: TelemetrySummary | null = job?.telemetry ?? null;
+  const telPath = join(dir, 'telemetry.json');
+  if (!telemetry && existsSync(telPath)) {
+    try { telemetry = JSON.parse(readFileSync(telPath, 'utf8')) as TelemetrySummary; } catch { telemetry = null; }
+  }
+
+  let wallTimeSec: number | null = telemetry?.wall_time_sec ?? null;
+  if (wallTimeSec === null && job?.started_at && job.finished_at) {
+    const startMs = Date.parse(job.started_at);
+    const endMs = Date.parse(job.finished_at);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      wallTimeSec = Math.round(((endMs - startMs) / 1000) * 100) / 100;
+    }
+  }
+
+  // Identify primary loss series for slope analysis
+  const lossCandidates = ['train_loss', 'loss', 'val_loss'];
+  let lossMetric: string | null = null;
+  let lossSeries: MetricPoint[] = [];
+  for (const name of lossCandidates) {
+    const s = points.filter(p => p.name === name).sort((a, b) => a.step - b.step);
+    if (s.length >= 2) {
+      lossMetric = name;
+      lossSeries = s;
+      break;
+    }
+  }
+  if (!lossMetric && run.spec.direction === 'minimize') {
+    const s = points.filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+    if (s.length >= 2) {
+      lossMetric = run.spec.metric;
+      lossSeries = s;
+    }
+  }
+
+  const lossSlopeOverall = linearSlope(lossSeries);
+  const mid = Math.ceil(lossSeries.length / 2);
+  const lossSlopeEarly = lossSeries.length >= 4 ? linearSlope(lossSeries.slice(0, mid)) : lossSlopeOverall;
+  const lossSlopeLate = lossSeries.length >= 4 ? linearSlope(lossSeries.slice(mid)) : lossSlopeOverall;
+
+  // Compute train/val gap when both train and val counterparts exist
+  const latestOf = (name: string) => points.filter(p => p.name === name).sort((a, b) => a.step - b.step).at(-1)?.value ?? null;
+  let trainValGap: number | null = null;
+  const trainLoss = latestOf('train_loss');
+  const valLoss = latestOf('val_loss');
+  if (trainLoss !== null && valLoss !== null) {
+    trainValGap = Math.round((valLoss - trainLoss) * 1e6) / 1e6;
+  } else {
+    const trainAcc = latestOf('train_acc') ?? latestOf('train_accuracy');
+    const valAcc = latestOf('val_acc') ?? latestOf('val_accuracy');
+    if (trainAcc !== null && valAcc !== null) {
+      trainValGap = Math.round((trainAcc - valAcc) * 1e6) / 1e6;
+    }
+  }
+
+  const maxStep = points.length > 0 ? Math.max(...points.map(p => p.step)) : 0;
+  const stepsPerSec = telemetry?.steps_per_sec ?? computeStepsPerSec(points, wallTimeSec);
+
+  const flags: string[] = [];
+  if (job?.watchdog_trigger) {
+    flags.push(`watchdog:${job.watchdog_trigger.code}`);
+  }
+  if (lossSlopeOverall !== null) {
+    if (lossSlopeOverall < -1e-6) flags.push('loss_decreasing');
+    else if (lossSlopeOverall > 1e-4) flags.push('loss_increasing');
+    else flags.push('loss_flat');
+  }
+  if (trainValGap !== null && trainValGap > 0.25) {
+    flags.push('overfitting_gap');
+  }
+  if (telemetry?.peak_vram_mib && telemetry.total_vram_mib && telemetry.peak_vram_mib / telemetry.total_vram_mib > 0.9) {
+    flags.push('high_vram_utilization');
+  }
+  if (run.status === 'failed' && !job?.watchdog_trigger) {
+    flags.push('process_failed');
+  }
+
+  const diagnostics: RunDiagnostics = {
+    schema_version: 1,
+    run_id: runId,
+    generated_at: now(),
+    loss_metric: lossMetric,
+    loss_slope_overall: lossSlopeOverall,
+    loss_slope_early: lossSlopeEarly,
+    loss_slope_late: lossSlopeLate,
+    train_val_gap: trainValGap,
+    total_steps: maxStep,
+    steps_per_sec: stepsPerSec,
+    wall_time_sec: wallTimeSec,
+    peak_vram_mib: telemetry?.peak_vram_mib ?? null,
+    mean_gpu_util_pct: telemetry?.mean_gpu_util_pct ?? null,
+    watchdog_trigger: job?.watchdog_trigger ?? null,
+    flags,
+  };
+
+  writeFileSync(join(dir, 'diagnostics.json'), JSON.stringify(diagnostics, null, 2), { mode: 0o600 });
+  store.transaction(() => {
+    const current = store.run(runId);
+    current.diagnostics = diagnostics;
+    store.put('runs', current);
+    store.event('diagnostics.generated', runId, { flags: diagnostics.flags, peak_vram_mib: diagnostics.peak_vram_mib, steps_per_sec: diagnostics.steps_per_sec });
+  });
+
+  return diagnostics;
+}
