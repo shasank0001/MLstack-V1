@@ -269,6 +269,13 @@ export interface RunTreeNode {
   delta_vs_parent: number | null;
   worktree_branch: string | null;
   diff_stats: Run['diff_stats'];
+  diagnostics_summary: {
+    flags: string[];
+    peak_vram_mib: number | null;
+    steps_per_sec: number | null;
+    loss_slope_overall: number | null;
+    train_val_gap: number | null;
+  } | null;
   children: RunTreeNode[];
 }
 
@@ -302,6 +309,13 @@ export function buildRunTree(store: Store, studyId?: string): RunTreeNode[] {
       delta_vs_parent: val !== null && parentVal !== null ? val - parentVal : null,
       worktree_branch: run.worktree_branch ?? null,
       diff_stats: run.diff_stats ?? null,
+      diagnostics_summary: run.diagnostics ? {
+        flags: run.diagnostics.flags,
+        peak_vram_mib: run.diagnostics.peak_vram_mib,
+        steps_per_sec: run.diagnostics.steps_per_sec,
+        loss_slope_overall: run.diagnostics.loss_slope_overall,
+        train_val_gap: run.diagnostics.train_val_gap,
+      } : null,
       children: [],
     });
   }

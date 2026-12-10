@@ -1,0 +1,148 @@
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { Store } from './store.js';
+import { metricPoints, runDirectory } from './core.js';
+import { removeRunWorktree } from './worktree.js';
+import type { Run } from './types.js';
+
+export interface RetentionResult {
+  study_id: string;
+  keep_top_k: number;
+  dry_run: boolean;
+  kept_checkpoints: string[];
+  pruned_checkpoints: string[];
+  kept_worktrees: string[];
+  pruned_worktrees: string[];
+  skipped_unarchived_worktrees: string[];
+  bytes_freed: number;
+}
+
+function dirBytes(dir: string): number {
+  if (!existsSync(dir)) return 0;
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) total += dirBytes(p);
+    else if (entry.isFile()) total += statSync(p).size;
+  }
+  return total;
+}
+
+function finalPrimaryMetric(store: Store, run: Run): number | null {
+  if (run.ingestion !== 'complete') return null;
+  try {
+    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+    return pts.at(-1)?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Worktree & checkpoint disk retention policy:
+ * - Keep checkpoints for: baseline (study.root_run_id) + top-K best completed runs + latest run + active runs.
+ * - Prune losing worktrees ONLY after verifying diff.patch, metrics (if ingested), and diagnostics.json are archived.
+ */
+export function applyRetentionPolicy(
+  store: Store,
+  studyId: string,
+  options: { keepTopK?: number; dryRun?: boolean } = {},
+): RetentionResult {
+  const study = store.study(studyId);
+  const keepTopK = Math.max(1, options.keepTopK ?? study.config?.keep_top_k ?? 2);
+  const dryRun = !!options.dryRun;
+
+  const runs = store.list<Run>('runs').filter(r => r.study_id === studyId);
+  const latestRun = runs.at(-1);
+
+  // Rank completed runs with primary metric to find top-K.
+  const scored = runs
+    .filter(r => r.status === 'completed')
+    .map(r => ({ run: r, value: finalPrimaryMetric(store, r) }))
+    .filter((x): x is { run: Run; value: number } => x.value !== null);
+
+  if (scored.length > 0) {
+    const dir = scored[0]!.run.spec.direction;
+    scored.sort((a, b) => (dir === 'maximize' ? b.value - a.value : a.value - b.value));
+  }
+  const topKIds = new Set(scored.slice(0, keepTopK).map(x => x.run.id));
+
+  const keepSet = new Set<string>();
+  if (study.root_run_id) keepSet.add(study.root_run_id);
+  if (latestRun) keepSet.add(latestRun.id);
+  for (const id of topKIds) keepSet.add(id);
+  for (const run of runs) {
+    if (['proposed', 'approved', 'active'].includes(run.status)) keepSet.add(run.id);
+  }
+
+  const kept_checkpoints: string[] = [];
+  const pruned_checkpoints: string[] = [];
+  const kept_worktrees: string[] = [];
+  const pruned_worktrees: string[] = [];
+  const skipped_unarchived_worktrees: string[] = [];
+  let bytes_freed = 0;
+
+  for (const run of runs) {
+    const dir = runDirectory(store, run.id);
+    const ckptDir = join(dir, 'checkpoints');
+    const hasCkpt = existsSync(ckptDir) && readdirSync(ckptDir).length > 0;
+    const wtPath = run.worktree_path ? resolve(store.root, run.worktree_path) : null;
+    const hasWt = !!(wtPath && existsSync(wtPath));
+
+    if (keepSet.has(run.id)) {
+      if (hasCkpt) kept_checkpoints.push(run.id);
+      if (hasWt) kept_worktrees.push(run.id);
+      continue;
+    }
+
+    // Prune checkpoints of losing runs.
+    if (hasCkpt) {
+      const size = dirBytes(ckptDir);
+      if (!dryRun) {
+        rmSync(ckptDir, { recursive: true, force: true });
+      }
+      bytes_freed += size;
+      pruned_checkpoints.push(run.id);
+    }
+
+    // Prune losing worktrees ONLY after verifying diff, metrics (if complete), and diagnostics are archived.
+    if (hasWt && wtPath) {
+      const hasDiff = existsSync(join(dir, 'diff.patch'));
+      const hasDiag = existsSync(join(dir, 'diagnostics.json'));
+      const hasMetrics = run.ingestion !== 'complete' || existsSync(join(dir, 'metrics.snapshot.json'));
+      if (!hasDiff || !hasDiag || !hasMetrics) {
+        skipped_unarchived_worktrees.push(run.id);
+        kept_worktrees.push(run.id);
+        continue;
+      }
+      const size = dirBytes(wtPath);
+      if (!dryRun) {
+        removeRunWorktree(store.root, wtPath, null); // Keep git branch ref for diff/tree history; remove working tree on disk!
+      }
+      bytes_freed += size;
+      pruned_worktrees.push(run.id);
+    }
+  }
+
+  if (!dryRun) {
+    store.event('study.retention_applied', studyId, {
+      keep_top_k: keepTopK,
+      pruned_checkpoints,
+      pruned_worktrees,
+      bytes_freed,
+    });
+  }
+
+  return {
+    study_id: studyId,
+    keep_top_k: keepTopK,
+    dry_run: dryRun,
+    kept_checkpoints,
+    pruned_checkpoints,
+    kept_worktrees,
+    pruned_worktrees,
+    skipped_unarchived_worktrees,
+    bytes_freed,
+  };
+}

@@ -12,7 +12,8 @@ import {
   gitStatusEntries,
   validateRelativeWorktreePath,
 } from './worktree.js';
-import type { AutonomousStudyConfig, Job, Run, RunSpec, Study, UnlockProposal } from './types.js';
+import type { AutonomousStudyConfig, Job, Run, RunSpec, Study, UnlockProposal, WatchdogConfig } from './types.js';
+import { compareRunsStatistical } from './compare.js';
 
 const MAX_IMMUTABLE_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB — lock small eval/split scripts & manifests, never multi-GB datasets.
 
@@ -30,6 +31,9 @@ export interface CreateAutonomousStudyInput {
   max_runs: number;
   max_wall_time_sec: number;
   max_total_wall_time_sec: number;
+  promote_after_seeds?: number;
+  keep_top_k?: number;
+  watchdogs?: WatchdogConfig;
   root_run_id?: string;
 }
 
@@ -169,6 +173,9 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
     max_runs: input.max_runs,
     max_wall_time_sec: input.max_wall_time_sec,
     max_total_wall_time_sec: input.max_total_wall_time_sec,
+    ...(input.promote_after_seeds !== undefined ? { promote_after_seeds: input.promote_after_seeds } : {}),
+    ...(input.keep_top_k !== undefined ? { keep_top_k: input.keep_top_k } : {}),
+    ...(input.watchdogs ? { watchdogs: input.watchdogs } : {}),
     approved_at: null,
     approval_digest: null,
   };
@@ -565,6 +572,118 @@ export function rejectStudyUnlock(store: Store, studyId: string, reason = 'Rejec
     store.event('study.unlock_rejected', study.id, { unlock_id: proposal.id, reason });
     return study;
   });
+}
+
+export interface PromotionGateResult {
+  eligible: boolean;
+  reasons: string[];
+  required_seeds: number;
+  observed_distinct_seeds: number;
+  candidate_run_ids: string[];
+  baseline_run_ids: string[];
+  promoted_run_id: string | null;
+  delta: number | null;
+}
+
+/**
+ * Evaluate optional multi-seed confirmation gate (`promote_after_seeds`) before promoting
+ * a candidate to the new parent baseline (`study.root_run_id`).
+ */
+export function evaluatePromotionGate(
+  store: Store,
+  studyId: string,
+  candidateRunIds: string[],
+  baselineRunIds?: string[],
+): PromotionGateResult {
+  const study = store.study(studyId);
+  const requiredSeeds = Math.max(1, study.config?.promote_after_seeds ?? 1);
+  const uniqueCandIds = [...new Set(candidateRunIds)];
+  const reasons: string[] = [];
+
+  if (uniqueCandIds.length === 0) {
+    throw new Error('At least one candidate run ID is required for promotion');
+  }
+
+  const candidates = uniqueCandIds.map(id => store.run(id));
+  for (const run of candidates) {
+    if (run.study_id !== studyId) reasons.push(`Run ${run.id} does not belong to study ${studyId}`);
+    if (run.status !== 'completed') reasons.push(`Run ${run.id} is not completed (${run.status})`);
+    if (run.ingestion !== 'complete') reasons.push(`Run ${run.id} metrics are not ingested (${run.ingestion})`);
+  }
+
+  const epochs = new Set(candidates.map(r => r.protocol_epoch ?? 1));
+  if (epochs.size > 1) reasons.push('Candidate runs span multiple protocol_epoch values');
+
+  const sourceDigests = new Set(candidates.map(r => r.provenance?.source_digest).filter(Boolean));
+  if (sourceDigests.size > 1) {
+    reasons.push('Candidate runs have different source_digest values; multi-seed confirmation requires identical code/config');
+  }
+
+  const seeds = candidates.map(r => r.spec.seed).filter((s): s is number => typeof s === 'number');
+  const distinctSeeds = new Set(seeds);
+  if (requiredSeeds > 1 && distinctSeeds.size < requiredSeeds) {
+    reasons.push(`Multi-seed confirmation requires ${requiredSeeds} distinct seeds (observed ${distinctSeeds.size})`);
+  }
+
+  const baseIds = baselineRunIds?.length
+    ? [...new Set(baselineRunIds)]
+    : (study.root_run_id ? [study.root_run_id] : []);
+
+  let delta: number | null = null;
+  if (reasons.length === 0 && baseIds.length > 0) {
+    const cmp = compareRunsStatistical(store, baseIds, uniqueCandIds);
+    if (cmp.compatibility !== 'comparable') {
+      reasons.push(`Not directly comparable to baseline: ${cmp.reasons.join('; ')}`);
+    } else if (cmp.delta === null) {
+      reasons.push('Unable to compute metric delta against baseline');
+    } else {
+      delta = cmp.delta;
+      const improved = cmp.direction === 'maximize' ? cmp.delta > 0 : cmp.delta < 0;
+      if (!improved) {
+        reasons.push(`Candidate mean (${cmp.candidate_mean}) did not improve over baseline mean (${cmp.baseline_mean})`);
+      }
+    }
+  }
+
+  const eligible = reasons.length === 0;
+  return {
+    eligible,
+    reasons,
+    required_seeds: requiredSeeds,
+    observed_distinct_seeds: distinctSeeds.size,
+    candidate_run_ids: uniqueCandIds,
+    baseline_run_ids: baseIds,
+    promoted_run_id: eligible ? uniqueCandIds[0]! : null,
+    delta,
+  };
+}
+
+export function promoteCandidate(
+  store: Store,
+  studyId: string,
+  candidateRunIds: string[],
+  baselineRunIds?: string[],
+): { study: Study; gate: PromotionGateResult } {
+  const gate = evaluatePromotionGate(store, studyId, candidateRunIds, baselineRunIds);
+  if (!gate.eligible || !gate.promoted_run_id) {
+    throw new Error(`Promotion gate failed: ${gate.reasons.join('; ')}`);
+  }
+  const study = store.transaction(() => {
+    const current = store.study(studyId);
+    const previousRoot = current.root_run_id ?? null;
+    current.root_run_id = gate.promoted_run_id;
+    store.put('studies', current);
+    store.event('study.candidate_promoted', current.id, {
+      previous_root_run_id: previousRoot,
+      promoted_run_id: gate.promoted_run_id,
+      candidate_run_ids: gate.candidate_run_ids,
+      observed_distinct_seeds: gate.observed_distinct_seeds,
+      required_seeds: gate.required_seeds,
+      delta: gate.delta,
+    });
+    return current;
+  });
+  return { study, gate };
 }
 
 export { assertCleanGitRepo };

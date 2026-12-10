@@ -14,10 +14,12 @@ import {
   approveStudyUnlock,
   createAutonomousStudy,
   prepareAutonomousRun,
+  promoteCandidate,
   proposeStudyUnlock,
   rejectStudyUnlock,
   studyBudgetUsage,
 } from './src/study.js';
+import { applyRetentionPolicy } from './src/retention.js';
 import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
 import { launch, requestCancellation, stopManagedRun } from './src/supervisor.js';
 import { readTail } from './src/evidence.js';
@@ -75,6 +77,9 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
       config: { type: 'string' },
       'root-run': { type: 'string' },
       run: { type: 'string' },
+      runs: { type: 'string' },
+      'keep-top-k': { type: 'string' },
+      'dry-run': { type: 'boolean', default: false },
       patch: { type: 'string' },
       reason: { type: 'string' },
       by: { type: 'string' },
@@ -186,6 +191,17 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
             const studyId = required(arg3 ?? values.study, '<study_id>');
             return { code: 0, output: { study: rejectStudyUnlock(store, studyId, values.reason) } };
           }
+          case 'promote': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const candIds = required(values.runs, '--runs').split(',').map(s => s.trim()).filter(Boolean);
+            const baseIds = values.baseline ? values.baseline.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+            return { code: 0, output: promoteCandidate(store, studyId, candIds, baseIds) };
+          }
+          case 'prune': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const keepTopK = values['keep-top-k'] ? Number(values['keep-top-k']) : undefined;
+            return { code: 0, output: applyRetentionPolicy(store, studyId, { keepTopK, dryRun: values['dry-run'] }) };
+          }
           default:
             throw new Error(`Unknown study subcommand: ${sub ?? '(none)'}`);
         }
@@ -225,6 +241,10 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
       }
 
       case 'runs': {
+        if (sub === 'tree') {
+          const tree = buildRunTree(store, values.study);
+          return { code: 0, output: { study_id: values.study ?? null, tree } };
+        }
         let runs = store.list<Run>('runs');
         if (values.study) runs = runs.filter(r => r.study_id === values.study);
         if (values.status) runs = runs.filter(r => r.status === values.status);
