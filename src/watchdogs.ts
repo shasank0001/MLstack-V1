@@ -33,21 +33,23 @@ export function sampleGpuTelemetry(timeoutMs = 800): GpuSample | null {
   }
 }
 
-/** Read process utime + stime ticks from /proc/<pid>/stat. */
+/** Read process utime + stime + cutime + cstime ticks from /proc/<pid>/stat. */
 export function readProcessCpuTicks(pid: number): number | null {
   try {
     const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/);
     const utime = Number(fields[11]);
     const stime = Number(fields[12]);
+    const cutime = Number(fields[13] ?? 0);
+    const cstime = Number(fields[14] ?? 0);
     if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
-    return utime + stime;
+    return utime + stime + (Number.isFinite(cutime) ? cutime : 0) + (Number.isFinite(cstime) ? cstime : 0);
   } catch {
     return null;
   }
 }
 
-/** Aggregate utime + stime ticks across an entire managed process group (handles wrapper launchers like uv/torchrun). */
+/** Aggregate utime + stime + reaped-child ticks across an entire managed process group (handles wrapper launchers like uv/torchrun). */
 export function readProcessGroupCpuTicks(groupPid: number): number | null {
   try {
     let total = 0;
@@ -62,8 +64,10 @@ export function readProcessGroupCpuTicks(groupPid: number): number | null {
         if (pgrp !== groupPid) continue;
         const utime = Number(fields[11]);
         const stime = Number(fields[12]);
+        const cutime = Number(fields[13] ?? 0);
+        const cstime = Number(fields[14] ?? 0);
         if (Number.isFinite(utime) && Number.isFinite(stime)) {
-          total += utime + stime;
+          total += utime + stime + (Number.isFinite(cutime) ? cutime : 0) + (Number.isFinite(cstime) ? cstime : 0);
           found += 1;
         }
       } catch { /* Process exited during scan. */ }
@@ -249,14 +253,16 @@ export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | nul
 
   // 4. Sustained GPU + CPU/stdout idle with startup grace
   if (input.hasStepOne) input.idle.seenStepOne = true;
-  const cpuAdvanced = input.cpuTicks !== null && input.idle.lastCpuTicks !== null && input.cpuTicks > input.idle.lastCpuTicks;
+  // Detect both CPU tick advances AND downward transitions (e.g. DataLoader worker subprocesses exiting cleanly)
+  // so an exiting worker never leaves lastCpuTicks artificially high and triggers false-positive idle kills.
+  const cpuChanged = input.cpuTicks !== null && input.idle.lastCpuTicks !== null && input.cpuTicks !== input.idle.lastCpuTicks;
   const outputAdvanced = input.outputBytes > input.idle.lastOutputBytes;
   const gpuActive = input.gpuSample !== null && input.gpuSample.gpu_util_pct > 2;
 
   if (input.idle.lastCpuTicks === null && input.cpuTicks !== null) {
     input.idle.lastCpuTicks = input.cpuTicks;
     input.idle.lastActiveAtMs = input.nowMs;
-  } else if (cpuAdvanced || outputAdvanced || gpuActive) {
+  } else if (cpuChanged || outputAdvanced || gpuActive) {
     input.idle.lastActiveAtMs = input.nowMs;
     if (input.cpuTicks !== null) input.idle.lastCpuTicks = input.cpuTicks;
     input.idle.lastOutputBytes = Math.max(input.idle.lastOutputBytes, input.outputBytes);

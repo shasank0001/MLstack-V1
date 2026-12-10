@@ -18,6 +18,8 @@ def _default_path() -> str:
 
 
 def log(step: int, metrics: dict | None = None, *, path: str | None = None, **kwargs: float) -> None:
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ValueError(f"step must be a nonnegative integer (got {step!r})")
     values = {**(metrics or {}), **kwargs}
     ts = int(time.time() * 1000)
     lines: list[str] = []
@@ -25,7 +27,7 @@ def log(step: int, metrics: dict | None = None, *, path: str | None = None, **kw
         num = float(val)
         if not math.isfinite(num):
             raise ValueError(f"Metric {name!r} at step {step} is not finite: {val!r}")
-        lines.append(json.dumps({"name": str(name), "value": num, "step": int(step), "timestamp": ts}) + "\n")
+        lines.append(json.dumps({"name": str(name), "value": num, "step": step, "timestamp": ts}) + "\n")
     if not lines:
         return
     target = path or _default_path()

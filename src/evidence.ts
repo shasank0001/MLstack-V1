@@ -12,7 +12,7 @@ export function readTail(path: string, maxBytes = 6000): { text: string; truncat
     const info = fstatSync(fd);
     if (!info.isFile()) throw new Error('Log is not a regular file');
     const bytes = info.size;
-    maxBytes = Math.max(0, Math.min(32000, Math.floor(maxBytes) || 0));
+    maxBytes = Math.max(0, Math.min(262144, Math.floor(maxBytes) || 0));
     const buffer = Buffer.alloc(Math.min(maxBytes, bytes));
     const length = readSync(fd, buffer, 0, buffer.length, Math.max(0, bytes - buffer.length));
     return { text: buffer.subarray(0, length).toString('utf8'), truncated: bytes > maxBytes, bytes };

@@ -20,12 +20,16 @@ export interface RetentionResult {
 function dirBytes(dir: string): number {
   if (!existsSync(dir)) return 0;
   let total = 0;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, entry.name);
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) total += dirBytes(p);
-    else if (entry.isFile()) total += statSync(p).size;
-  }
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      try {
+        if (entry.isDirectory()) total += dirBytes(p);
+        else if (entry.isFile()) total += statSync(p).size;
+      } catch { /* Ignore transient file removal during scan. */ }
+    }
+  } catch { /* Ignore unreadable directory during scan. */ }
   return total;
 }
 
@@ -85,7 +89,8 @@ export function applyRetentionPolicy(
   if (latestRun) keepSet.add(latestRun.id);
   for (const id of topKIds) keepSet.add(id);
   for (const run of runs) {
-    if (['proposed', 'approved', 'active'].includes(run.status)) keepSet.add(run.id);
+    // Protect 'unknown' runs too: supervisor may have died while an orphaned child is still running.
+    if (['proposed', 'approved', 'active', 'unknown'].includes(run.status)) keepSet.add(run.id);
   }
 
   const kept_checkpoints: string[] = [];

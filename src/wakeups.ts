@@ -47,14 +47,19 @@ export function readNewWakeups(stateDir: string | undefined, fromOffset: number,
   }
   if (bytesRead <= 0) return { events: [], nextOffset: offset };
 
-  const chunk = buf.subarray(0, bytesRead).toString('utf8');
-  const lastNewline = chunk.lastIndexOf('\n');
-  if (lastNewline === -1) {
+  const slice = buf.subarray(0, bytesRead);
+  const lastNewlineByte = slice.lastIndexOf(0x0a);
+  if (lastNewlineByte === -1) {
+    // If the buffer filled up with no newline at all, advance past the oversized corrupt/long chunk
+    // so wakeup delivery never stalls permanently.
+    if (bytesRead >= maxBytes) {
+      return { events: [], nextOffset: offset + bytesRead };
+    }
     // Wait for trailing newline to complete the JSONL line.
     return { events: [], nextOffset: offset };
   }
-  const complete = chunk.slice(0, lastNewline);
-  const consumedBytes = Buffer.byteLength(chunk.slice(0, lastNewline + 1), 'utf8');
+  const complete = slice.subarray(0, lastNewlineByte).toString('utf8');
+  const consumedBytes = lastNewlineByte + 1;
   const events: WakeupEvent[] = [];
   for (const line of complete.split(/\r?\n/)) {
     const trimmed = line.trim();

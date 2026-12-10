@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store, now } from './store.js';
@@ -81,31 +81,43 @@ export async function publishToSinks(
  * and diagnostics settle immediately without blocking on external sink I/O.
  */
 export function dispatchAsyncSinks(store: Store, runId: string): void {
-  // Fast-path: if MLSTACK_PYTHON explicitly points to a nonexistent path and only MLflow is registered,
-  // avoid spawning a doomed detached Node process.
-  if (defaultSinks.length === 1 && defaultSinks[0]?.name === 'mlflow' &&
-      process.env.MLSTACK_PYTHON && !existsSync(process.env.MLSTACK_PYTHON)) {
-    store.transaction(() => {
-      const run = store.run(runId);
-      run.mlflow_error = `MLflow Python interpreter not found: ${process.env.MLSTACK_PYTHON}`;
-      run.sink_status = {
-        ...(run.sink_status ?? {}),
-        mlflow: { status: 'error', updated_at: now(), error: run.mlflow_error },
-      };
-      store.put('runs', run);
-    });
-    return;
-  }
+  const customSinks = defaultSinks.filter(s => s.name !== 'mlflow');
+  const hasMlflow = defaultSinks.some(s => s.name === 'mlflow');
+  const mlflowMissing = hasMlflow && !!(process.env.MLSTACK_PYTHON && !existsSync(process.env.MLSTACK_PYTHON));
 
   store.transaction(() => {
     const run = store.run(runId);
     const pending: NonNullable<typeof run.sink_status> = { ...(run.sink_status ?? {}) };
     for (const sink of defaultSinks) {
-      pending[sink.name] = { status: 'pending', updated_at: now(), error: null };
+      if (sink.name === 'mlflow' && mlflowMissing) {
+        const msg = `MLflow Python interpreter not found: ${process.env.MLSTACK_PYTHON}`;
+        run.mlflow_error = msg;
+        pending[sink.name] = { status: 'error', updated_at: now(), error: msg };
+      } else {
+        pending[sink.name] = { status: 'pending', updated_at: now(), error: null };
+      }
     }
     run.sink_status = pending;
     store.put('runs', run);
   });
+
+  // Dispatch custom in-memory sinks asynchronously using a fresh store connection so caller may close its store.
+  if (customSinks.length > 0) {
+    const root = store.root;
+    queueMicrotask(() => {
+      let asyncStore: Store | undefined;
+      try {
+        asyncStore = new Store(root);
+        void publishToSinks(asyncStore, runId, customSinks)
+          .catch(() => { /* Recorded per-sink. */ })
+          .finally(() => asyncStore?.close());
+      } catch {
+        asyncStore?.close();
+      }
+    });
+  }
+
+  if (!hasMlflow || mlflowMissing) return;
 
   const runnerScript = fileURLToPath(new URL('./telemetry-sink.js', import.meta.url));
   const child = spawn(process.execPath, [runnerScript, store.root, runId], {
@@ -129,7 +141,11 @@ export function dispatchAsyncSinks(store: Store, runId: string): void {
   child.unref();
 }
 
-const isEntrypoint = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+})();
 if (isEntrypoint) {
   const [root, runId] = process.argv.slice(2);
   if (root && runId && existsSync(join(root, '.mlstack', 'ledger.db'))) {
