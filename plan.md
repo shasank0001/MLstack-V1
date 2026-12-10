@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **v0.7 — Zero-Token Watchdogs, Diagnostics & Async MLflow complete** (95/95 passing tests, 0 skipped, including real async MLflow); ready for `v0.8`. Last updated: 10 December 2026.
+Status: **v0.8 — Autonomous Study Driver & Core Agent Upgrade complete** (101/101 passing tests, 0 skipped; Neon-reviewed v0.6–v0.7 hardened); ready for `v0.9 → v1.0`. Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
@@ -309,9 +309,13 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 
 ### v0.8 — Autonomous Study Driver & Core Agent Upgrade
 
-- [ ] Build the context-resetting outer autonomous study loop (`mlctl study step` / Pi autonomous runner) with a compact per-iteration state packet usable by Pi, Claude Code, and Codex.
-- [ ] Replace static prose playbooks with a tight, progressive declarative `Researcher` profile (`profile.yaml` + `SKILL.md` + `AGENTS.md` shim) driven by `runs tree`, `git diff`, and `diagnostics_json` (building on the 5 core workflows consolidated in Pre-v0.6).
-- [ ] Wire compact watchdog & run-completion wakeups into Pi Terminal UI via `.mlstack/wakeups.jsonl` / `events`.
+- [x] Build the context-resetting outer autonomous study loop (`mlctl study step` / Pi autonomous runner) with a compact per-iteration state packet usable by Pi, Claude Code, and Codex.
+- [x] Replace static prose playbooks with a tight, progressive declarative `Researcher` profile (`profile.yaml` + `SKILL.md` + `AGENTS.md` shim) driven by `runs tree`, `git diff`, and `diagnostics_json` (building on the 5 core workflows consolidated in Pre-v0.6).
+- [x] Wire compact watchdog & run-completion wakeups into Pi Terminal UI via `.mlstack/wakeups.jsonl` / `events`.
+
+#### v0.8 Verification Notes (10 December 2026)
+
+- `npm run check` and `npm test` pass **101/101** tests (0 failed, 0 skipped): covers `mlctl study step --json/--prompt` bounded state packets (`needs_approval`, `ready_for_iteration`, `paused_awaiting_unlock`, `budget_exhausted`), bundled `profiles/researcher/` (`profile.yaml`, `SKILL.md`, `AGENTS.md` shim) via `mlctl profile show`, and `.mlstack/wakeups.jsonl` tailing + deduplicated Pi Terminal UI notifications.
 
 ### v0.9 → v1.0 — `mlctl inspect`, Hardening & Final-Year Demo
 
