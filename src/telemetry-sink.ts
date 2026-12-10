@@ -113,6 +113,19 @@ export function dispatchAsyncSinks(store: Store, runId: string): void {
     stdio: 'ignore',
     cwd: store.root,
   });
+  child.on('error', error => {
+    try {
+      store.transaction(() => {
+        const run = store.run(runId);
+        const msg = `Async sink spawn failed: ${error.message}`;
+        run.sink_status = {
+          ...(run.sink_status ?? {}),
+          mlflow: { status: 'error', updated_at: now(), error: msg },
+        };
+        store.put('runs', run);
+      });
+    } catch { /* Store may already be closed. */ }
+  });
   child.unref();
 }
 

@@ -3,8 +3,9 @@
  * mlctl — Agent-agnostic MLStack execution control plane CLI.
  * Zero LLM / Pi dependencies; read-only commands read `.mlstack/ledger.db` directly in WAL mode.
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Store } from './src/store.js';
 import { approve, createStudy, metricPoints, propose, readLiveMetrics, runDirectory } from './src/core.js';
@@ -42,11 +43,14 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl study propose-unlock <study_id> --patch <file> --reason <text> [--by <author>]
   mlctl study approve-unlock <study_id>
   mlctl study reject-unlock <study_id> [--reason <text>]
+  mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>]
+  mlctl study prune <study_id> [--keep-top-k <k>] [--dry-run]
   mlctl run propose --study <study_id> --spec <file>
   mlctl run approve <run_id>
   mlctl run launch <run_id>
   mlctl run show <run_id>
   mlctl runs [--study <study_id>] [--status <status>] [--limit <n>]
+  mlctl runs tree [--study <study_id>]
   mlctl tree [--study <study_id>]
   mlctl diff <run_id>
   mlctl compare <baseline_id> <candidate_id> [--aggregation final|best|mean] [--seed <int>]
@@ -60,6 +64,15 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
 function required(value: string | undefined, label: string): string {
   if (!value || !value.trim()) throw new Error(`Missing required argument: ${label}`);
   return value;
+}
+
+function parseIntFlag(value: string | undefined, label: string, min = 0): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < min) {
+    throw new Error(`${label} must be an integer >= ${min} (got ${value})`);
+  }
+  return parsed;
 }
 
 export async function runMlctl(argv: string[]): Promise<{ code: number; output: unknown }> {
@@ -112,7 +125,7 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
     cmd === 'compare' ||
     cmd === 'logs' ||
     cmd === 'events' ||
-    (cmd === 'study' && (sub === 'list' || sub === 'show')) ||
+    (cmd === 'study' && (sub === 'list' || sub === 'show' || (sub === 'prune' && values['dry-run']))) ||
     (cmd === 'run' && sub === 'show');
 
   const store = new Store(root, { readOnly: isReadOnlyCommand });
@@ -153,6 +166,9 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
             const title = required(values.title, '--title');
             const hypothesis = required(values.hypothesis, '--hypothesis');
             const mode = values.mode ?? (values.config ? 'autonomous' : 'interactive');
+            if (mode !== 'interactive' && mode !== 'autonomous') {
+              throw new Error(`--mode must be interactive or autonomous (got ${mode})`);
+            }
             if (mode === 'autonomous') {
               const cfgPath = required(values.config, '--config');
               const cfg = JSON.parse(readFileSync(resolve(cfgPath), 'utf8'));
@@ -199,7 +215,7 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
           }
           case 'prune': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
-            const keepTopK = values['keep-top-k'] ? Number(values['keep-top-k']) : undefined;
+            const keepTopK = parseIntFlag(values['keep-top-k'], '--keep-top-k', 1);
             return { code: 0, output: applyRetentionPolicy(store, studyId, { keepTopK, dryRun: values['dry-run'] }) };
           }
           default:
@@ -232,8 +248,14 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
             const runId = required(arg3 ?? values.run, '<run_id>');
             const run = store.run(runId);
             const job = store.jobFor(runId) ?? null;
-            const metrics = run.ingestion === 'complete' ? metricPoints(store, run) : readLiveMetrics(store, run);
-            return { code: 0, output: { run, job, metrics, live: run.status === 'active' } };
+            let metrics: ReturnType<typeof metricPoints> = [];
+            let metricError: string | null = null;
+            try {
+              metrics = run.ingestion === 'complete' ? metricPoints(store, run) : readLiveMetrics(store, run);
+            } catch (error) {
+              metricError = error instanceof Error ? error.message : String(error);
+            }
+            return { code: 0, output: { run, job, metrics, ...(metricError ? { metric_error: metricError } : {}), live: run.status === 'active' } };
           }
           default:
             throw new Error(`Unknown run subcommand: ${sub ?? '(none)'}`);
@@ -248,9 +270,12 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
         let runs = store.list<Run>('runs');
         if (values.study) runs = runs.filter(r => r.study_id === values.study);
         if (values.status) runs = runs.filter(r => r.status === values.status);
-        const limit = values.limit ? Math.max(1, Number(values.limit)) : runs.length;
+        const limit = parseIntFlag(values.limit, '--limit', 1) ?? runs.length;
         const sliced = runs.slice(-limit).reverse().map(run => {
-          const pts = run.ingestion === 'complete' ? metricPoints(store, run) : readLiveMetrics(store, run);
+          let pts: ReturnType<typeof metricPoints> = [];
+          try {
+            pts = run.ingestion === 'complete' ? metricPoints(store, run) : readLiveMetrics(store, run);
+          } catch { pts = []; }
           const primary = pts.filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step).at(-1) ?? null;
           return {
             id: run.id,
@@ -277,10 +302,18 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
       case 'diff': {
         const runId = required(sub ?? values.run, '<run_id>');
         const run = store.run(runId);
+        const runDir = runDirectory(store, runId);
         const patchFile = run.diff_stats?.patch_path
           ? resolve(store.root, run.diff_stats.patch_path)
-          : join(runDirectory(store, runId), 'diff.patch');
-        const patch = existsSync(patchFile) ? readFileSync(patchFile, 'utf8') : null;
+          : join(runDir, 'diff.patch');
+        if (!patchFile.startsWith(runDir + sep)) {
+          throw new Error('Diff patch path escapes run directory');
+        }
+        let patch: string | null = null;
+        if (existsSync(patchFile)) {
+          const size = statSync(patchFile).size;
+          patch = size <= 256 * 1024 ? readFileSync(patchFile, 'utf8') : readTail(patchFile, 256 * 1024).text;
+        }
         const mutableDiff = runMutableDiffVsParent(store, run);
         return {
           code: 0,
@@ -318,7 +351,7 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
       case 'logs': {
         const runId = required(sub ?? values.run, '<run_id>');
         const run = store.run(runId);
-        const tailBytes = values.tail ? Math.max(256, Math.min(65536, Number(values.tail))) : 6000;
+        const tailBytes = Math.min(65536, parseIntFlag(values.tail, '--tail', 256) ?? 6000);
         const dir = runDirectory(store, runId);
         return {
           code: 0,
@@ -341,8 +374,8 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
 
       case 'events': {
         const events = store.events({
-          limit: values.limit ? Number(values.limit) : 100,
-          since_seq: values.since !== undefined ? Number(values.since) : undefined,
+          limit: parseIntFlag(values.limit, '--limit', 1) ?? 100,
+          since_seq: parseIntFlag(values.since, '--since', 0),
           aggregate_id: values.aggregate,
           type: values.type,
         });
@@ -357,7 +390,11 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
   }
 }
 
-const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+})();
 if (isEntrypoint) {
   const compact = process.argv.includes('--json');
   runMlctl(process.argv.slice(2))

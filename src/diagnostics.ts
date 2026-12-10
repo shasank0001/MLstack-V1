@@ -91,7 +91,10 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
     }
   }
 
-  const maxStep = points.length > 0 ? Math.max(...points.map(p => p.step)) : 0;
+  let maxStep = 0;
+  for (const p of points) {
+    if (p.step > maxStep) maxStep = p.step;
+  }
   const stepsPerSec = telemetry?.steps_per_sec ?? computeStepsPerSec(points, wallTimeSec);
 
   const flags: string[] = [];

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { now } from './store.js';
 import type { MetricPoint, TelemetrySummary, WatchdogConfig, WatchdogTrigger } from './types.js';
@@ -33,7 +33,7 @@ export function sampleGpuTelemetry(timeoutMs = 800): GpuSample | null {
   }
 }
 
-/** Read process utime + stime ticks from /proc/<pid>/stat for stall detection. */
+/** Read process utime + stime ticks from /proc/<pid>/stat. */
 export function readProcessCpuTicks(pid: number): number | null {
   try {
     const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -44,6 +44,33 @@ export function readProcessCpuTicks(pid: number): number | null {
     return utime + stime;
   } catch {
     return null;
+  }
+}
+
+/** Aggregate utime + stime ticks across an entire managed process group (handles wrapper launchers like uv/torchrun). */
+export function readProcessGroupCpuTicks(groupPid: number): number | null {
+  try {
+    let total = 0;
+    let found = 0;
+    for (const name of readdirSync('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const raw = readFileSync(`/proc/${name}/stat`, 'utf8');
+        const fields = raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/);
+        if (fields[0] === 'Z') continue;
+        const pgrp = Number(fields[2]);
+        if (pgrp !== groupPid) continue;
+        const utime = Number(fields[11]);
+        const stime = Number(fields[12]);
+        if (Number.isFinite(utime) && Number.isFinite(stime)) {
+          total += utime + stime;
+          found += 1;
+        }
+      } catch { /* Process exited during scan. */ }
+    }
+    return found > 0 ? total : readProcessCpuTicks(groupPid);
+  } catch {
+    return readProcessCpuTicks(groupPid);
   }
 }
 
@@ -111,8 +138,8 @@ export interface IdleTrackerState {
   seenStepOne: boolean;
 }
 
-export function createIdleTracker(startMs: number): IdleTrackerState {
-  return { lastActiveAtMs: startMs, lastCpuTicks: null, lastOutputBytes: 0, seenStepOne: false };
+export function createIdleTracker(startMs: number, initialOutputBytes = 0): IdleTrackerState {
+  return { lastActiveAtMs: startMs, lastCpuTicks: null, lastOutputBytes: initialOutputBytes, seenStepOne: false };
 }
 
 export interface Tier1Input {
@@ -138,9 +165,19 @@ const OOM_PATTERNS = [
 ];
 
 const NAN_INF_LOG_PATTERNS = [
-  /\b(?:train_)?loss\s*[=:]\s*(?:nan|inf|-inf)\b/i,
+  /\b(?:train_|val_|eval_)?loss\s*[=:]\s*(?:nan|inf|-inf)\b/i,
   /Metric\s+['"][^'"]+['"]\s+at step\s+\d+\s+is not finite/i,
 ];
+
+function jsonlLineHasNonFinite(trimmed: string): boolean {
+  if (/"value"\s*:\s*(?:null|NaN|Infinity|-Infinity|"NaN"|"Infinity"|"-Infinity")\b/i.test(trimmed)) {
+    return true;
+  }
+  if (/"metrics"\s*:\s*\{[^}]*:\s*(?:null|NaN|Infinity|-Infinity|"NaN"|"Infinity"|"-Infinity")\b/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
 
 /** Tier 1 process-local watchdogs: OOM, NaN/Inf, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time. */
 export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | null {
@@ -183,7 +220,7 @@ export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | nul
       for (const line of input.rawMetricsJsonl.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        if (/"value"\s*:\s*(?:null|NaN|Infinity|-Infinity|"NaN"|"Infinity"|"-Infinity")/i.test(trimmed)) {
+        if (jsonlLineHasNonFinite(trimmed)) {
           return {
             tier: 1,
             code: 'nan_inf',
@@ -255,6 +292,14 @@ export interface Tier2Input {
   config?: WatchdogConfig;
 }
 
+function selectSingleSeries(points: MetricPoint[], candidates: string[]): MetricPoint[] {
+  for (const name of candidates) {
+    const series = points.filter(p => p.name === name).sort((a, b) => a.step - b.step);
+    if (series.length > 0) return series;
+  }
+  return [];
+}
+
 /** Tier 2 study watchdogs: divergence, flatlining, study wall-time cap, and opt-in 25% baseline pruning. */
 export function evaluateTier2Watchdogs(input: Tier2Input): WatchdogTrigger | null {
   const cfg = input.config ?? {};
@@ -271,51 +316,60 @@ export function evaluateTier2Watchdogs(input: Tier2Input): WatchdogTrigger | nul
     };
   }
 
-  // 2. Divergence detection on loss series
+  // 2. Divergence detection on a single consistent loss series (never mixing distinct metric names)
   if (cfg.divergence_enabled ?? true) {
-    const lossSeries = input.points
-      .filter(p => p.name === 'train_loss' || p.name === 'loss' || (input.direction === 'minimize' && p.name === input.primaryMetric))
-      .sort((a, b) => a.step - b.step);
+    const lossNames = input.direction === 'minimize'
+      ? ['train_loss', 'loss', input.primaryMetric]
+      : ['train_loss', 'loss'];
+    const lossSeries = selectSingleSeries(input.points, lossNames);
     if (lossSeries.length >= 4) {
       const initial = Math.abs(lossSeries[0]!.value);
-      const minLoss = Math.min(...lossSeries.slice(0, -3).map(p => Math.abs(p.value)));
-      const threshold = Math.max(initial * 5, minLoss * 10, 1e-6);
-      const tail3 = lossSeries.slice(-3);
-      if (tail3.every(p => p.value > threshold)) {
-        return {
-          tier: 2,
-          code: 'divergence',
-          reason: `Training loss diverged (last 3 values > ${threshold.toFixed(4)}: ${tail3.map(p => p.value).join(', ')})`,
-          triggered_at: now(),
-          evidence: { initial_loss: lossSeries[0]!.value, threshold, recent: tail3 },
-        };
+      let minLoss = Infinity;
+      for (let i = 0; i < lossSeries.length - 3; i++) {
+        const absVal = Math.abs(lossSeries[i]!.value);
+        if (absVal < minLoss) minLoss = absVal;
+      }
+      if (initial > 1e-6 || (Number.isFinite(minLoss) && minLoss > 1e-6)) {
+        const threshold = Math.max(initial * 5, Number.isFinite(minLoss) ? minLoss * 10 : 0);
+        const tail3 = lossSeries.slice(-3);
+        if (threshold > 0 && tail3.every(p => p.value > threshold)) {
+          return {
+            tier: 2,
+            code: 'divergence',
+            reason: `Training loss (${tail3[0]!.name}) diverged (last 3 values > ${threshold.toFixed(4)}: ${tail3.map(p => p.value).join(', ')})`,
+            triggered_at: now(),
+            evidence: { metric: tail3[0]!.name, initial_loss: lossSeries[0]!.value, threshold, recent: tail3 },
+          };
+        }
       }
     }
   }
 
-  // 3. Flatlining detection
+  // 3. Flatlining detection on a single consistent metric series (never mixing distinct metrics)
   const flatSteps = cfg.flatline_steps ?? 12;
   if (flatSteps >= 4) {
-    const series = input.points
-      .filter(p => p.name === 'train_loss' || p.name === 'loss' || p.name === input.primaryMetric)
-      .sort((a, b) => a.step - b.step);
+    const series = selectSingleSeries(input.points, ['train_loss', 'loss', input.primaryMetric]);
     if (series.length >= flatSteps) {
       const tail = series.slice(-flatSteps);
-      const vals = tail.map(p => p.value);
-      const span = Math.max(...vals) - Math.min(...vals);
-      if (span < 1e-9) {
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      for (const p of tail) {
+        if (p.value < minVal) minVal = p.value;
+        if (p.value > maxVal) maxVal = p.value;
+      }
+      if (maxVal - minVal < 1e-9) {
         return {
           tier: 2,
           code: 'flatline',
-          reason: `Metric flatlined at ${vals[0]} for ${flatSteps} consecutive steps`,
+          reason: `Metric ${tail[0]!.name} flatlined at ${tail[0]!.value} for ${flatSteps} consecutive steps`,
           triggered_at: now(),
-          evidence: { metric: tail[0]!.name, value: vals[0], consecutive_steps: flatSteps },
+          evidence: { metric: tail[0]!.name, value: tail[0]!.value, consecutive_steps: flatSteps },
         };
       }
     }
   }
 
-  // 4. Opt-in 25% baseline pruning (disabled by default!)
+  // 4. Opt-in 25% baseline pruning (disabled by default; sign-safe for negative/zero values and step-aligned)
   if (cfg.enable_baseline_pruning && input.baselinePoints && input.baselinePoints.length > 0) {
     const frac = cfg.prune_after_fraction ?? 0.25;
     const margin = cfg.prune_margin_fraction ?? 0.25;
@@ -325,27 +379,35 @@ export function evaluateTier2Watchdogs(input: Tier2Input): WatchdogTrigger | nul
       const baseMaxStep = baseSeries.at(-1)!.step;
       const curLatest = curSeries.at(-1)!;
       if (baseMaxStep > 0 && curLatest.step >= baseMaxStep * frac) {
-        // Find baseline point closest to curLatest.step (or baseline final if only final exists).
-        const baseRef = baseSeries.find(p => p.step >= curLatest.step) ?? baseSeries.at(-1)!;
-        const baseVal = baseRef.value;
-        const curVal = curLatest.value;
-        const worse = input.direction === 'minimize'
-          ? curVal > baseVal * (1 + margin)
-          : curVal < baseVal * (1 - margin);
-        if (worse) {
-          return {
-            tier: 2,
-            code: 'baseline_pruned',
-            reason: `Opt-in baseline pruning: ${input.primaryMetric}=${curVal} at step ${curLatest.step} is >${Math.round(margin * 100)}% worse than baseline ${baseVal}`,
-            triggered_at: now(),
-            evidence: {
-              metric: input.primaryMetric,
-              step: curLatest.step,
-              current_value: curVal,
-              baseline_value: baseVal,
-              margin_fraction: margin,
-            },
-          };
+        // Align baseline reference at or below curLatest.step (never compare early candidate step to final converged baseline step).
+        let baseRef: MetricPoint | null = null;
+        for (const bp of baseSeries) {
+          if (bp.step <= curLatest.step) baseRef = bp;
+          else break;
+        }
+        if (baseRef && Math.abs(baseRef.value) > 1e-12) {
+          const baseVal = baseRef.value;
+          const curVal = curLatest.value;
+          const deltaMargin = Math.abs(baseVal) * margin;
+          const worse = input.direction === 'minimize'
+            ? curVal > baseVal + deltaMargin
+            : curVal < baseVal - deltaMargin;
+          if (worse) {
+            return {
+              tier: 2,
+              code: 'baseline_pruned',
+              reason: `Opt-in baseline pruning: ${input.primaryMetric}=${curVal} at step ${curLatest.step} is >${Math.round(margin * 100)}% worse than baseline ${baseVal} (step ${baseRef.step})`,
+              triggered_at: now(),
+              evidence: {
+                metric: input.primaryMetric,
+                step: curLatest.step,
+                baseline_step: baseRef.step,
+                current_value: curVal,
+                baseline_value: baseVal,
+                margin_fraction: margin,
+              },
+            };
+          }
         }
       }
     }

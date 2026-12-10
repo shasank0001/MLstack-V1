@@ -147,6 +147,14 @@ export function compareRunsStatistical(
   if (!baselineIds.length || !candidateIds.length) {
     throw new Error('Both baseline and candidate run IDs are required');
   }
+  const uniqueBase = new Set(baselineIds);
+  const uniqueCand = new Set(candidateIds);
+  if (uniqueBase.size !== baselineIds.length || uniqueCand.size !== candidateIds.length) {
+    throw new Error('Duplicate run IDs are not allowed within baseline or candidate groups');
+  }
+  for (const id of uniqueBase) {
+    if (uniqueCand.has(id)) throw new Error(`Run ${id} cannot appear in both baseline and candidate groups`);
+  }
   const baselineRuns = baselineIds.map(id => store.run(id));
   const candidateRuns = candidateIds.map(id => store.run(id));
   const allRuns = [...baselineRuns, ...candidateRuns];
@@ -165,7 +173,23 @@ export function compareRunsStatistical(
   let mismatch = false;
   let missing = false;
 
-  // Validate protocol/metric consistency across all runs.
+  // Validate protocol/metric consistency across ALL runs (catching non-null conflicts even when first has null).
+  for (const field of ['dataset', 'split', 'evaluation'] as const) {
+    const nonNull = new Set(allRuns.map(r => r.spec.protocol[field]).filter((v): v is string => !!v));
+    if (nonNull.size > 1) {
+      mismatch = true;
+      reasons.push(`Different ${field}: ${[...nonNull].join(' / ')}`);
+    }
+    if (allRuns.some(r => !r.spec.protocol[field])) {
+      missing = true;
+      reasons.push(`Unknown ${field} identity`);
+    }
+  }
+  const metricsSet = new Set(allRuns.map(r => `${r.spec.metric}::${r.spec.direction}`));
+  if (metricsSet.size > 1) {
+    mismatch = true;
+    reasons.push('Different primary metric or optimization direction');
+  }
   for (const run of allRuns.slice(1)) {
     const facts = comparisonFacts(store, first.id, run.id);
     if (facts.compatibility === 'not_directly_comparable') {
@@ -293,10 +317,16 @@ export function buildRunTree(store: Store, studyId?: string): RunTreeNode[] {
     valueMap.set(run.id, val);
   }
 
+  const runById = new Map(runs.map(r => [r.id, r]));
   const nodeMap = new Map<string, RunTreeNode>();
   for (const run of runs) {
     const val = valueMap.get(run.id) ?? null;
-    const parentVal = run.parent_run_id ? (valueMap.get(run.parent_run_id) ?? null) : null;
+    const parent = run.parent_run_id ? runById.get(run.parent_run_id) : undefined;
+    const sameBasis = parent &&
+      (parent.protocol_epoch ?? 1) === (run.protocol_epoch ?? 1) &&
+      parent.spec.metric === run.spec.metric &&
+      parent.spec.direction === run.spec.direction;
+    const parentVal = sameBasis ? (valueMap.get(parent.id) ?? null) : null;
     nodeMap.set(run.id, {
       id: run.id,
       name: run.spec.name,

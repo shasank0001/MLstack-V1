@@ -50,23 +50,35 @@ export function applyRetentionPolicy(
   options: { keepTopK?: number; dryRun?: boolean } = {},
 ): RetentionResult {
   const study = store.study(studyId);
-  const keepTopK = Math.max(1, options.keepTopK ?? study.config?.keep_top_k ?? 2);
+  const rawKeepTopK = options.keepTopK ?? study.config?.keep_top_k ?? 2;
+  if (!Number.isInteger(rawKeepTopK) || rawKeepTopK < 1) {
+    throw new Error(`keep_top_k must be a positive integer (got ${rawKeepTopK})`);
+  }
+  const keepTopK = rawKeepTopK;
   const dryRun = !!options.dryRun;
+  const currentEpoch = study.protocol_epoch ?? 1;
 
   const runs = store.list<Run>('runs').filter(r => r.study_id === studyId);
   const latestRun = runs.at(-1);
 
-  // Rank completed runs with primary metric to find top-K.
-  const scored = runs
-    .filter(r => r.status === 'completed')
-    .map(r => ({ run: r, value: finalPrimaryMetric(store, r) }))
-    .filter((x): x is { run: Run; value: number } => x.value !== null);
-
-  if (scored.length > 0) {
-    const dir = scored[0]!.run.spec.direction;
-    scored.sort((a, b) => (dir === 'maximize' ? b.value - a.value : a.value - b.value));
+  // Rank completed runs in the current protocol_epoch only, grouped by (metric, direction),
+  // so stale pre-unlock runs with a buggy evaluator can never evict current-epoch top-K checkpoints.
+  const groups = new Map<string, { run: Run; value: number }[]>();
+  for (const r of runs) {
+    if (r.status !== 'completed' || (r.protocol_epoch ?? 1) !== currentEpoch) continue;
+    const value = finalPrimaryMetric(store, r);
+    if (value === null) continue;
+    const key = `${r.spec.metric}::${r.spec.direction}`;
+    const arr = groups.get(key) ?? [];
+    arr.push({ run: r, value });
+    groups.set(key, arr);
   }
-  const topKIds = new Set(scored.slice(0, keepTopK).map(x => x.run.id));
+  const topKIds = new Set<string>();
+  for (const arr of groups.values()) {
+    const dir = arr[0]!.run.spec.direction;
+    arr.sort((a, b) => (dir === 'maximize' ? b.value - a.value : a.value - b.value));
+    for (const item of arr.slice(0, keepTopK)) topKIds.add(item.run.id);
+  }
 
   const keepSet = new Set<string>();
   if (study.root_run_id) keepSet.add(study.root_run_id);

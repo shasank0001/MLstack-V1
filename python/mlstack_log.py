@@ -18,14 +18,18 @@ def _default_path() -> str:
 
 
 def log(step: int, metrics: dict | None = None, *, path: str | None = None, **kwargs: float) -> None:
-    target = path or _default_path()
-    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
     values = {**(metrics or {}), **kwargs}
     ts = int(time.time() * 1000)
+    lines: list[str] = []
+    for name, val in values.items():
+        num = float(val)
+        if not math.isfinite(num):
+            raise ValueError(f"Metric {name!r} at step {step} is not finite: {val!r}")
+        lines.append(json.dumps({"name": str(name), "value": num, "step": int(step), "timestamp": ts}) + "\n")
+    if not lines:
+        return
+    target = path or _default_path()
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
     with open(target, "a", encoding="utf-8") as fh:
-        for name, val in values.items():
-            num = float(val)
-            if not math.isfinite(num):
-                raise ValueError(f"Metric {name!r} at step {step} is not finite: {val!r}")
-            fh.write(json.dumps({"name": str(name), "value": num, "step": int(step), "timestamp": ts}) + "\n")
+        fh.writelines(lines)
         fh.flush()
