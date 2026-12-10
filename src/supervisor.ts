@@ -13,6 +13,42 @@ import type { Job, ProcessIdentity } from './types.js';
 export function launch(store: Store, runId: string): Job {
   const existing = store.jobFor(runId);
   if (existing) return existing;
+
+  // Perform slow git snapshot, diff archiving, and source provenance OUTSIDE SQLite BEGIN IMMEDIATE
+  // so concurrent workers writing 2-5s heartbeats never hit SQLITE_BUSY.
+  const initialRun = store.run(runId);
+  if (initialRun.kind !== 'managed' || initialRun.status !== 'approved') {
+    throw new Error('Approve this managed run before launching it');
+  }
+  const initialStudy = store.study(initialRun.study_id);
+  let preparedDiffStats = initialRun.diff_stats ?? null;
+  let preparedProvenance = initialRun.provenance;
+  let preparedDigest = initialRun.approval_digest;
+
+  if (initialStudy.mode === 'autonomous') {
+    assertAutonomousStudyReady(store, initialStudy);
+    assertAutonomousRunMatchesStudy(initialStudy, initialRun);
+    if (!initialRun.worktree_path || !initialRun.worktree_branch) {
+      throw new Error('Autonomous runs require an isolated git worktree');
+    }
+    const wtPath = resolve(store.root, initialRun.worktree_path);
+    if (!existsSync(wtPath)) throw new Error(`Run worktree is missing: ${initialRun.worktree_path}`);
+    const verified = verifyWorktreeLocks(initialStudy, wtPath);
+    let parentRef = initialStudy.base_ref!;
+    if (initialRun.parent_run_id) {
+      const parent = store.run(initialRun.parent_run_id);
+      if ((parent.protocol_epoch ?? 1) === (initialStudy.protocol_epoch ?? 1) && parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+        parentRef = parent.worktree_branch;
+      }
+    }
+    commitWorktreeSnapshot(wtPath, initialRun.id, verified.modified_mutable_files);
+    preparedDiffStats = archiveRunDiff(store, initialRun, parentRef, wtPath);
+    preparedProvenance = provenance(wtPath, initialRun.spec);
+    preparedDigest = executionDigest(initialRun.spec, preparedProvenance);
+  } else {
+    assertApproval(store, initialRun);
+  }
+
   const job = store.transaction(() => {
     const duplicate = store.jobFor(runId);
     if (duplicate) return duplicate;
@@ -22,25 +58,11 @@ export function launch(store: Store, runId: string): Job {
     if (study.mode === 'autonomous') {
       assertAutonomousStudyReady(store, study);
       assertAutonomousRunMatchesStudy(study, run);
-      if (!run.worktree_path || !run.worktree_branch) {
-        throw new Error('Autonomous runs require an isolated git worktree');
-      }
-      const wtPath = resolve(store.root, run.worktree_path);
-      if (!existsSync(wtPath)) throw new Error(`Run worktree is missing: ${run.worktree_path}`);
-      const verified = verifyWorktreeLocks(study, wtPath);
-      let parentRef = study.base_ref!;
-      if (run.parent_run_id) {
-        const parent = store.run(run.parent_run_id);
-        if ((parent.protocol_epoch ?? 1) === (study.protocol_epoch ?? 1) && parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
-          parentRef = parent.worktree_branch;
-        }
-      }
-      commitWorktreeSnapshot(wtPath, run.id, verified.modified_mutable_files);
-      run.diff_stats = archiveRunDiff(store, run, parentRef, wtPath);
-      run.provenance = provenance(wtPath, run.spec);
-      run.approval_digest = executionDigest(run.spec, run.provenance);
-    } else {
-      assertApproval(store, run);
+      run.diff_stats = preparedDiffStats;
+      run.provenance = preparedProvenance;
+      run.approval_digest = preparedDigest;
+    } else if (run.approval_digest !== initialRun.approval_digest) {
+      throw new Error('Run approval changed concurrently; retry launch');
     }
     if (existsSync(metricsPath(store, run))) throw new Error('Metrics output already exists. Use a new output path to avoid stale evidence.');
     const record: Job = { id: id('job'), run_id: runId, status: 'queued', worker: null, child: null, created_at: now(), started_at: null, finished_at: null, heartbeat_at: null, exit_code: null, signal: null, reason: null, cancel_requested: false };

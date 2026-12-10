@@ -3,7 +3,7 @@ import { closeSync, mkdirSync, openSync, existsSync, writeFileSync } from 'node:
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store, now } from './store.js';
-import { assertApproval, ingest, metricPoints, metricsJsonlPath, metricsPath, readLiveMetrics, runDirectory, runWorkspaceRoot, snapshotSource } from './core.js';
+import { assertApproval, ingest, metricPoints, metricsJsonlPath, metricsPath, readLiveMetrics, runDirectory, runWorkspaceRoot, snapshotSource, trainMetricsJsonlPath } from './core.js';
 import { captureTrainingEnvironment } from './artifacts.js';
 import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, studyBudgetUsage, verifyWorktreeLocks } from './study.js';
 import { groupMembers, sameProcess, type GroupMember } from './supervisor.js';
@@ -46,6 +46,7 @@ async function runPhase(
   executionStart: number,
   timeoutSeconds: number,
   isEvalPhase: boolean,
+  phaseMetricsJsonlPath: string,
   telemetry: TelemetryCollector,
   baselinePoints: MetricPoint[],
 ): Promise<PhaseResult> {
@@ -58,7 +59,7 @@ async function runPhase(
   const dir = runDirectory(store, run.id);
   const stdoutPath = join(dir, 'stdout.log');
   const stderrPath = join(dir, 'stderr.log');
-  const jsonlPath = metricsJsonlPath(store, run);
+  const jsonlPath = phaseMetricsJsonlPath;
 
   const wdConfig = study.config?.watchdogs;
   const heartbeatIntervalMs = Math.max(2000, Math.min(5000, wdConfig?.heartbeat_interval_ms ?? 2500));
@@ -160,7 +161,7 @@ async function runPhase(
             lastWatchdogCheckMs = nowMs;
             const gpuSample = shouldSampleGpu ? sampleGpuTelemetry(600) : null;
             telemetry.record(gpuSample);
-            const livePoints = readLiveMetrics(store, run);
+            const livePoints = readLiveMetrics(store, run, jsonlPath);
             const rawJsonl = existsSync(jsonlPath) ? readTail(jsonlPath, 32000).text : '';
             const logTail = `${readTail(stdoutPath, 4000).text}\n${readTail(stderrPath, 4000).text}`;
             const cpuTicks = child.pid ? readProcessGroupCpuTicks(child.pid) : null;
@@ -224,6 +225,28 @@ async function runPhase(
       }
       clearTimeout(escalation);
       escalation = undefined;
+    }
+    // Even on normal exit, ensure no lingering background descendants survive in the detached process group
+    // (critical for two-phase train -> eval so surviving train children cannot mutate eval.py or metrics).
+    if (!stopReason && child.pid) {
+      const pid = child.pid;
+      const leftovers = groupMembers(pid).filter(m => m.session === pid);
+      if (leftovers.length > 0) {
+        groupAnchors = leftovers;
+        try { process.kill(-pid, 'SIGTERM'); } catch { /* Already exited. */ }
+        const termDeadline = Date.now() + 1500;
+        while (Date.now() < termDeadline && verifiedLivingGroup(pid).length > 0) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const stillAlive = verifiedLivingGroup(pid);
+        if (stillAlive.length > 0 && stillAlive.some(m => alive(m))) {
+          try { process.kill(-pid, 'SIGKILL'); } catch { /* Already exited. */ }
+          const killDeadline = Date.now() + 1500;
+          while (Date.now() < killDeadline && verifiedLivingGroup(pid).length > 0) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        }
+      }
     }
     return { ...result, stopReason, watchdogTrigger };
   } finally {
@@ -298,28 +321,43 @@ async function main() {
 
     const pythonHelperDir = fileURLToPath(new URL('../../python', import.meta.url));
     const existingPyPath = process.env.PYTHONPATH;
-    const childEnv: NodeJS.ProcessEnv = {
+    const isTwoPhase = !!(run.spec.eval_command && run.spec.eval_command.length > 0);
+    const trainJsonl = isTwoPhase ? trainMetricsJsonlPath(store, run) : jsonlPath;
+    const trainMetricsJson = isTwoPhase ? join(dir, 'train.metrics.json') : output;
+    const baseEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? '1',
+      PYTHONDONTWRITEBYTECODE: study.mode === 'autonomous' ? '1' : (process.env.PYTHONDONTWRITEBYTECODE ?? '1'),
       PYTHONPATH: existingPyPath ? `${existingPyPath}:${pythonHelperDir}` : pythonHelperDir,
       MLSTACK_RUN_ID: run.id,
-      MLSTACK_METRICS_PATH: output,
-      MLSTACK_METRICS_JSONL_PATH: jsonlPath,
       MLSTACK_OUTPUT_DIR: outputsDir,
       MLSTACK_CHECKPOINT_DIR: checkpointsDir,
       MLSTACK_WORKTREE_DIR: execCwd,
+      ...(run.spec.seed !== undefined ? { MLSTACK_SEED: String(run.spec.seed) } : {}),
+    };
+    const trainEnv: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      MLSTACK_PHASE: 'train',
+      MLSTACK_METRICS_PATH: trainMetricsJson,
+      MLSTACK_METRICS_JSONL_PATH: trainJsonl,
+    };
+    const evalEnv: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      MLSTACK_PHASE: 'eval',
+      MLSTACK_METRICS_PATH: output,
+      MLSTACK_METRICS_JSONL_PATH: jsonlPath,
     };
 
     const trainResult = await runPhase(
-      store, jobId, run, study, run.spec.command, execCwd, childEnv,
-      [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, false, telemetry, baselinePoints,
+      store, jobId, run, study, run.spec.command, execCwd, trainEnv,
+      [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, false, trainJsonl, telemetry, baselinePoints,
     );
 
     let finalResult = trainResult;
-    if (!trainResult.stopReason && !trainResult.error && trainResult.code === 0 && run.spec.eval_command?.length) {
-      // Two-phase train -> eval: re-verify study approval, run match, and immutable locks before separate eval process.
+    if (!trainResult.stopReason && !trainResult.error && trainResult.code === 0 && isTwoPhase && run.spec.eval_command?.length) {
+      // Two-phase train -> eval: re-verify study readiness/approval, run match, and immutable locks before separate eval process.
       if (study.mode === 'autonomous') {
         const freshStudy = store.study(run.study_id);
+        assertAutonomousStudyReady(store, freshStudy);
         assertAutonomousRunMatchesStudy(freshStudy, run);
         verifyWorktreeLocks(freshStudy, execCwd);
       }
@@ -327,14 +365,17 @@ async function main() {
         finalResult = { code: null, signal: null, stopReason: 'User requested cancellation', watchdogTrigger: null };
       } else {
         finalResult = await runPhase(
-          store, jobId, run, study, run.spec.eval_command, execCwd, childEnv,
-          [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, true, telemetry, baselinePoints,
+          store, jobId, run, study, run.spec.eval_command, execCwd, evalEnv,
+          [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, true, jsonlPath, telemetry, baselinePoints,
         );
       }
     }
 
     const wallSec = (Date.now() - executionStart) / 1000;
-    const finalTel = telemetry.summary(readLiveMetrics(store, run), wallSec);
+    const finalLive = isTwoPhase
+      ? [...readLiveMetrics(store, run, trainJsonl), ...readLiveMetrics(store, run, jsonlPath)]
+      : readLiveMetrics(store, run, jsonlPath);
+    const finalTel = telemetry.summary(finalLive, wallSec);
     writeFileSync(join(dir, 'telemetry.json'), JSON.stringify(finalTel, null, 2), { mode: 0o600 });
 
     store.transaction(() => {
