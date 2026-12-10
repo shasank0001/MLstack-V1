@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Store, now } from './store.js';
 import { assertApproval, ingest, metricsPath, runDirectory, runWorkspaceRoot, snapshotSource } from './core.js';
 import { captureTrainingEnvironment } from './artifacts.js';
@@ -136,8 +137,11 @@ async function main() {
     verifyPreLaunch();
     if (store.job(jobId).cancel_requested) throw new Error('Cancelled before process launch');
 
+    const pythonHelperDir = fileURLToPath(new URL('../../python', import.meta.url));
+    const existingPyPath = process.env.PYTHONPATH;
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      PYTHONPATH: existingPyPath ? `${existingPyPath}:${pythonHelperDir}` : pythonHelperDir,
       MLSTACK_RUN_ID: run.id,
       MLSTACK_METRICS_PATH: output,
       MLSTACK_METRICS_JSONL_PATH: jsonlPath,

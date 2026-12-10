@@ -100,14 +100,69 @@ function captureAfterIngest(store: Store, runId: string): void {
   try { captureRunArtifacts(store, runId, { refresh: true }); }
   catch (error) { store.transaction(() => { const run = store.run(runId); run.capture_error = error instanceof Error ? error.message : String(error); store.put('runs', run); store.event('artifacts.error', runId, { error: run.capture_error }); }); }
 }
+export function metricsJsonlPath(store: Store, run: Run): string {
+  if (run.spec.metrics_file?.endsWith('.jsonl')) {
+    return projectPath(runWorkspaceRoot(store, run), run.spec.metrics_file);
+  }
+  return join(runDirectory(store, run.id), 'metrics.jsonl');
+}
+
+export function parseMetricsJsonl(raw: string, options: { toleratePartialTail?: boolean } = {}): MetricsDocument {
+  const lines = raw.split(/\r?\n/);
+  const points: unknown[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      if (options.toleratePartialTail && i === lines.length - 1) break;
+      throw new Error(`Invalid JSONL at line ${i + 1}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error(`JSONL line ${i + 1} must be a JSON object`);
+    }
+    const obj = parsed as Record<string, unknown>;
+    if ('metrics' in obj && obj.metrics && typeof obj.metrics === 'object' && !Array.isArray(obj.metrics)) {
+      const step = obj.step;
+      const ts = obj.timestamp;
+      for (const [name, value] of Object.entries(obj.metrics as Record<string, unknown>)) {
+        points.push({ name, value, step, ...(ts !== undefined ? { timestamp: ts } : {}) });
+      }
+    } else {
+      points.push(obj);
+    }
+  }
+  return validateMetrics({ schema_version: 1, metrics: points });
+}
+
+export function readLiveMetrics(store: Store, run: Run): MetricPoint[] {
+  const jsonl = metricsJsonlPath(store, run);
+  if (!existsSync(jsonl)) return [];
+  try {
+    if (statSync(jsonl).size > 32 * 1024 * 1024) return [];
+    const raw = readFileSync(jsonl, 'utf8');
+    if (!raw.trim()) return [];
+    return parseMetricsJsonl(raw, { toleratePartialTail: true }).metrics;
+  } catch {
+    return [];
+  }
+}
+
 export function ingest(store: Store, runId: string): { status: string; points: number; error?: string } {
   const run = store.run(runId);
   if (run.kind === 'imported') throw new Error('Imported evidence is read-only. Re-import to refresh it.');
   if (['proposed', 'approved', 'active'].includes(run.status)) throw new Error('Ingestion waits until execution has finished');
   const dir = runDirectory(store, run.id); mkdirSync(dir, { recursive: true });
   try {
-    const path = metricsPath(store, run);
-    if (!existsSync(path)) {
+    const jsonPath = metricsPath(store, run);
+    const jsonlPath = metricsJsonlPath(store, run);
+    const isConfiguredJsonl = !!run.spec.metrics_file?.endsWith('.jsonl');
+    const hasJson = !isConfiguredJsonl && existsSync(jsonPath);
+    const hasJsonl = existsSync(jsonlPath);
+
+    if (!hasJson && !hasJsonl) {
       store.transaction(() => {
         const current = store.run(run.id); current.ingestion = 'not_available'; current.ingestion_error = null;
         if (current.mlflow) current.mlflow_error = 'Metric evidence is unavailable; MLflow still points to the previous captured revision';
@@ -116,15 +171,33 @@ export function ingest(store: Store, runId: string): { status: string; points: n
       captureAfterIngest(store, run.id);
       return { status: 'not_available', points: 0 };
     }
-    if (statSync(path).size > 32 * 1024 * 1024) throw new Error('Metrics document exceeds 32 MiB');
-    const doc = validateMetrics(JSON.parse(readFileSync(path, 'utf8')));
+
+    let doc: MetricsDocument;
+    let sourceLabel = jsonPath;
+    if (hasJson && hasJsonl) {
+      if (statSync(jsonPath).size > 32 * 1024 * 1024 || statSync(jsonlPath).size > 32 * 1024 * 1024) {
+        throw new Error('Metrics document exceeds 32 MiB');
+      }
+      const jsonlDoc = parseMetricsJsonl(readFileSync(jsonlPath, 'utf8'));
+      const jsonDoc = validateMetrics(JSON.parse(readFileSync(jsonPath, 'utf8')));
+      doc = validateMetrics({ schema_version: 1, metrics: [...jsonlDoc.metrics, ...jsonDoc.metrics] });
+      sourceLabel = `${jsonlPath} + ${jsonPath}`;
+    } else if (hasJsonl) {
+      if (statSync(jsonlPath).size > 32 * 1024 * 1024) throw new Error('Metrics document exceeds 32 MiB');
+      doc = parseMetricsJsonl(readFileSync(jsonlPath, 'utf8'));
+      sourceLabel = jsonlPath;
+    } else {
+      if (statSync(jsonPath).size > 32 * 1024 * 1024) throw new Error('Metrics document exceeds 32 MiB');
+      doc = validateMetrics(JSON.parse(readFileSync(jsonPath, 'utf8')));
+    }
+
     writeFileSync(join(dir, 'metrics.snapshot.json'), JSON.stringify(doc, null, 2));
     const evidence = saveEvidence(store, run.id, 'metrics', doc);
     store.transaction(() => {
       const current = store.run(run.id);
       if (current.mlflow && current.metrics_evidence?.sha256 !== evidence.sha256) current.mlflow_error = 'Metric evidence changed; sync MLflow to publish the latest revision';
       current.metrics_evidence = evidence; current.ingestion = 'complete'; current.ingestion_error = null;
-      store.put('runs', current); store.event('metrics.ingested', run.id, { points: doc.metrics.length, source: path });
+      store.put('runs', current); store.event('metrics.ingested', run.id, { points: doc.metrics.length, source: sourceLabel });
       const datasetVersion = current.spec.protocol.dataset;
       const splitDigest = current.spec.split_digest ?? current.spec.protocol.split;
       if (datasetVersion && splitDigest) {
