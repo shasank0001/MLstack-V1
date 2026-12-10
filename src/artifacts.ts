@@ -34,7 +34,14 @@ export function selectedArtifactPath(root: string, file: string): string {
   const target = resolve(root, file); const rel = relative(root, target);
   if (rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Artifact path escapes project');
   let current = root;
-  for (const part of file.split('/')) { current = join(current, part); if (existsSync(current) && lstatSync(current).isSymbolicLink()) throw new Error('Artifact paths must not contain symlinks'); }
+  for (const part of file.split('/')) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) throw new Error('Artifact paths must not contain symlinks');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
   if (existsSync(target) && realpathSync(target) !== target) throw new Error('Artifact path must be canonical');
   return target;
 }

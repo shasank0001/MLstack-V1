@@ -11,10 +11,11 @@ import { fixture, spec, settled } from './fixtures.js';
 
 process.env.MLSTACK_PYTHON = '/nonexistent/mlstack-mlctl-tests';
 
-function mlctlCli(args: string[]): unknown {
+function mlctlCli(args: string[], extraEnv: Record<string, string> = {}): unknown {
   const stdout = execFileSync(process.execPath, [resolve('dist/mlctl.js'), ...args, '--json'], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...extraEnv },
   });
   return JSON.parse(stdout.trim());
 }
@@ -60,7 +61,9 @@ test('mlctl --json runs all core commands with daemon-independent WAL reads and 
       // Create & approve autonomous study via CLI subprocess.
       const created = mlctlCli(['study', 'create', '--project', root, '--title', 'Auto', '--hypothesis', 'LR tuning', '--mode', 'autonomous', '--config', cfgFile]) as { study: { id: string } };
       const studyId = created.study.id;
-      mlctlCli(['study', 'approve', studyId, '--project', root]);
+      // Non-interactive approval without explicit host env fails closed (agents cannot self-approve).
+      assert.throws(() => mlctlCli(['study', 'approve', studyId, '--project', root, '--yes']), /interactive terminal|TTY/i);
+      mlctlCli(['study', 'approve', studyId, '--project', root, '--yes'], { MLSTACK_ALLOW_NON_INTERACTIVE_APPROVAL: '1' });
 
       // Propose & launch baseline run.
       const p1 = mlctlCli(['run', 'propose', '--project', root, '--study', studyId, '--spec', specFile]) as { run: { id: string } };

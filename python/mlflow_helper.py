@@ -90,7 +90,9 @@ def main(request):
             stage = Path(directory)
             for artifact in manifest['files']:
                 source = root / artifact['captured_path']
-                destination = stage / artifact['path']
+                destination = (stage / artifact['path']).resolve()
+                if not destination.is_relative_to(stage.resolve()):
+                    raise ValueError('Artifact staging path escaped temporary directory: ' + artifact['path'])
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(source.read_bytes())
                 parent = str(Path(artifact['path']).parent)

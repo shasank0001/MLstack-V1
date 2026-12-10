@@ -8,13 +8,14 @@ import {
   assertCleanGitRepo,
   createRunWorktree,
   createStudyBaseRef,
+  gitIgnoredEntries,
   gitRefExists,
   gitStatusEntries,
   removeRunWorktree,
   validateRelativeWorktreePath,
 } from './worktree.js';
 import { compareRunsStatistical } from './compare.js';
-import type { AutonomousStudyConfig, Job, Run, RunSpec, Study, UnlockProposal, WatchdogConfig } from './types.js';
+import type { AutonomousStudyConfig, Job, Protocol, Run, RunSpec, Study, UnlockProposal, WatchdogConfig } from './types.js';
 
 const MAX_IMMUTABLE_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB — lock small eval/split scripts & manifests, never multi-GB datasets.
 
@@ -25,6 +26,9 @@ export interface CreateAutonomousStudyInput {
   hypothesis: string;
   command_template: string[];
   eval_command_template?: string[];
+  metric?: string;
+  direction?: 'maximize' | 'minimize';
+  protocol?: Protocol;
   immutable_paths: string[];
   mutable_paths: string[];
   allowed_output_paths?: string[];
@@ -183,6 +187,18 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
       }
     }
   }
+  if (input.metric !== undefined && (typeof input.metric !== 'string' || !input.metric.trim())) {
+    throw new Error('metric must be a nonempty string when specified');
+  }
+  if (input.direction !== undefined && input.direction !== 'maximize' && input.direction !== 'minimize') {
+    throw new Error('direction must be maximize or minimize when specified');
+  }
+  if (input.protocol !== undefined) {
+    const p = input.protocol as unknown as Record<string, unknown>;
+    if (!p || typeof p !== 'object' || ['dataset', 'split', 'evaluation'].some(k => p[k] !== null && typeof p[k] !== 'string')) {
+      throw new Error('protocol requires dataset, split, evaluation (strings or explicit null)');
+    }
+  }
   if (!Number.isInteger(input.max_runs) || input.max_runs < 1 || input.max_runs > 10000) {
     throw new Error('max_runs must be an integer between 1 and 10000');
   }
@@ -210,6 +226,9 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
     const config: AutonomousStudyConfig = {
       command_template: input.command_template,
       ...(input.eval_command_template ? { eval_command_template: input.eval_command_template } : {}),
+      ...(input.metric ? { metric: input.metric.trim() } : {}),
+      ...(input.direction ? { direction: input.direction } : {}),
+      ...(input.protocol ? { protocol: { dataset: input.protocol.dataset, split: input.protocol.split, evaluation: input.protocol.evaluation } } : {}),
       immutable_paths,
       mutable_paths,
       immutable_digest,
@@ -235,6 +254,8 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
       protocol_epoch: 1,
       base_ref: baseRef,
       root_run_id: input.root_run_id ?? null,
+      adopted_baseline_run_id: input.root_run_id ?? null,
+      baseline_run_ids: input.root_run_id ? [input.root_run_id] : null,
       config,
       pending_unlock: null,
     };
@@ -254,11 +275,19 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
 export function adoptBaselineRun(store: Store, studyId: string, runId: string): Study {
   return store.transaction(() => {
     const study = store.study(studyId);
+    if (study.status === 'paused_awaiting_approval') {
+      throw new Error('Cannot adopt baseline while study is paused awaiting unlock approval');
+    }
     const run = store.run(runId);
     if (run.status !== 'completed') {
       throw new Error(`Only completed runs can be adopted as study baseline (got ${run.status})`);
     }
+    if ((run.protocol_epoch ?? 1) !== (study.protocol_epoch ?? 1)) {
+      throw new Error(`Baseline run protocol_epoch (${run.protocol_epoch ?? 1}) does not match study protocol_epoch (${study.protocol_epoch ?? 1})`);
+    }
     study.root_run_id = run.id;
+    study.adopted_baseline_run_id = run.id;
+    study.baseline_run_ids = [run.id];
     store.put('studies', study);
     store.event('study.baseline_adopted', study.id, { root_run_id: run.id });
     return study;
@@ -296,7 +325,9 @@ export function studyBudgetUsage(store: Store, studyId: string): {
   total_wall_time_sec: number;
 } {
   const study = store.study(studyId);
-  const runs = store.list<Run>('runs').filter(r => r.study_id === studyId && r.id !== study.root_run_id);
+  // Only exclude an explicitly adopted baseline run, never a promoted autonomous candidate.
+  const excludedBaselineId = study.adopted_baseline_run_id ?? null;
+  const runs = store.list<Run>('runs').filter(r => r.study_id === studyId && r.id !== excludedBaselineId);
   let totalWallSec = 0;
   for (const run of runs) {
     const job: Job | undefined = store.jobFor(run.id);
@@ -354,6 +385,25 @@ export function assertAutonomousRunMatchesStudy(study: Study, run: Run): void {
   }
   if ((run.protocol_epoch ?? 1) !== (study.protocol_epoch ?? 1)) {
     throw new Error(`Run protocol_epoch (${run.protocol_epoch ?? 1}) does not match current study protocol_epoch (${study.protocol_epoch ?? 1})`);
+  }
+  if (config.metric && run.spec.metric !== config.metric) {
+    throw new Error(`Autonomous run metric (${run.spec.metric}) does not match approved study metric (${config.metric})`);
+  }
+  if (config.direction && run.spec.direction !== config.direction) {
+    throw new Error(`Autonomous run direction (${run.spec.direction}) does not match approved study direction (${config.direction})`);
+  }
+  if (config.protocol) {
+    for (const field of ['dataset', 'split', 'evaluation'] as const) {
+      if (run.spec.protocol[field] !== config.protocol[field]) {
+        throw new Error(`Autonomous run protocol.${field} (${run.spec.protocol[field]}) does not match approved study protocol.${field} (${config.protocol[field]})`);
+      }
+    }
+  }
+  if (run.spec.metrics_file) {
+    const cleanMf = validateRelativeWorktreePath(run.spec.metrics_file);
+    if (pathMatchesTier(cleanMf, config.mutable_paths) || pathMatchesTier(cleanMf, config.immutable_paths)) {
+      throw new Error(`Autonomous run metrics_file cannot reside inside mutable_paths or immutable_paths: ${cleanMf}`);
+    }
   }
 }
 
@@ -428,6 +478,21 @@ export function verifyWorktreeLocks(study: Study, worktreePath: string): {
     }
   }
 
+  // Also reject `.gitignore`-matched files (e.g. planted `__pycache__/*.pyc` or `.env`)
+  // outside declared symlink_caches and allowed_output_paths.
+  const ignoredFiles = gitIgnoredEntries(realWt, true);
+  for (const file of ignoredFiles) {
+    if (symlinkTargets.includes(file)) continue;
+    if (pathMatchesTier(file, symlinkTargets)) {
+      throw new Error(`Unexpected ignored file under symlink cache path: ${file}`);
+    }
+    if (pathMatchesTier(file, allowedOutputs)) {
+      assertNoSymlinkInRelativePath(realWt, file);
+      continue;
+    }
+    throw new Error(`Ignored file outside allowed_output_paths is forbidden in autonomous worktree: ${file}`);
+  }
+
   return { ok: true, immutable_digest: actualDigest, modified_mutable_files: [...modifiedMutable] };
 }
 
@@ -437,9 +502,9 @@ export function verifyWorktreeLocks(study: Study, worktreePath: string): {
  */
 export function prepareAutonomousRun(store: Store, studyId: string, input: Partial<RunSpec> & {
   name: string;
-  metric: string;
-  direction: 'maximize' | 'minimize';
-  protocol: RunSpec['protocol'];
+  metric?: string;
+  direction?: 'maximize' | 'minimize';
+  protocol?: RunSpec['protocol'];
 }): Run {
   const study = store.study(studyId);
   assertAutonomousStudyReady(store, study, { checkNewRunCap: true });
@@ -461,6 +526,28 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
   if (timeoutSec > config.max_wall_time_sec) {
     throw new Error(`Run timeout_seconds (${timeoutSec}s) exceeds study max_wall_time_sec (${config.max_wall_time_sec}s)`);
   }
+  const metric = input.metric ?? config.metric;
+  const direction = input.direction ?? config.direction;
+  const protocol = input.protocol ?? config.protocol;
+  if (config.metric && metric !== config.metric) {
+    throw new Error(`Autonomous run metric (${metric}) must match approved study metric (${config.metric})`);
+  }
+  if (config.direction && direction !== config.direction) {
+    throw new Error(`Autonomous run direction (${direction}) must match approved study direction (${config.direction})`);
+  }
+  if (config.protocol && protocol) {
+    for (const field of ['dataset', 'split', 'evaluation'] as const) {
+      if (protocol[field] !== config.protocol[field]) {
+        throw new Error(`Autonomous run protocol.${field} (${protocol[field]}) must match approved study protocol.${field} (${config.protocol[field]})`);
+      }
+    }
+  }
+  if (input.metrics_file) {
+    const cleanMf = validateRelativeWorktreePath(input.metrics_file);
+    if (pathMatchesTier(cleanMf, config.mutable_paths) || pathMatchesTier(cleanMf, config.immutable_paths)) {
+      throw new Error(`Autonomous run metrics_file cannot reside inside mutable_paths or immutable_paths: ${cleanMf}`);
+    }
+  }
 
   const currentEpoch = study.protocol_epoch ?? 1;
   const parentId = input.parent_run_id ?? input.baseline_run_id ?? study.root_run_id ?? null;
@@ -476,6 +563,9 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
 
   const spec = validateSpec({
     ...input,
+    metric,
+    direction,
+    protocol,
     command,
     ...(evalCommand ? { eval_command: evalCommand } : {}),
     timeout_seconds: timeoutSec,
@@ -632,6 +722,31 @@ export function approveStudyUnlock(store: Store, studyId: string): {
   try {
     execFileSync('git', ['worktree', 'add', tempWt, study.base_ref], { cwd: store.root, stdio: ['ignore', 'pipe', 'pipe'] });
     execFileSync('git', ['apply', '--index', storedPatch], { cwd: tempWt, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Validate staged diff: unlock patches may ONLY modify regular file blobs inside immutable_paths.
+    const rawDiff = execFileSync('git', ['diff', '--cached', '--raw', '-z'], {
+      cwd: tempWt, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const tokens = rawDiff.split('\0').filter(Boolean);
+    if (tokens.length === 0) {
+      throw new Error('Unlock patch produced no staged changes');
+    }
+    const immutableSet = new Set(study.config.immutable_paths);
+    for (let i = 0; i < tokens.length; i++) {
+      const meta = tokens[i]!;
+      const parts = meta.replace(/^:/, '').split(' ');
+      const newMode = parts[1];
+      const status = parts[4] ?? '';
+      const firstPath = tokens[++i];
+      const secondPath = (status.startsWith('R') || status.startsWith('C')) ? tokens[++i] : undefined;
+      if (newMode !== '100644' && newMode !== '100755') {
+        throw new Error(`Unlock patch may only produce regular files (got mode ${newMode ?? 'unknown'} for ${firstPath ?? 'unknown'})`);
+      }
+      for (const touched of [firstPath, secondPath].filter((p): p is string => !!p)) {
+        if (!immutableSet.has(touched)) {
+          throw new Error(`Unlock patch touches path outside immutable_paths: ${touched}`);
+        }
+      }
+    }
     execFileSync('git', [
       '-c', 'user.name=MLStack',
       '-c', 'user.email=mlstack@local',
@@ -762,7 +877,9 @@ export function evaluatePromotionGate(
 
   const baseIds = baselineRunIds?.length
     ? [...new Set(baselineRunIds)]
-    : (study.root_run_id ? [study.root_run_id] : []);
+    : (study.baseline_run_ids?.length
+      ? [...new Set(study.baseline_run_ids)]
+      : (study.root_run_id ? [study.root_run_id] : []));
 
   let delta: number | null = null;
   if (reasons.length === 0 && baseIds.length > 0) {
@@ -811,6 +928,7 @@ export function promoteCandidate(
     const current = store.study(studyId);
     const previousRoot = current.root_run_id ?? null;
     current.root_run_id = gate.promoted_run_id;
+    current.baseline_run_ids = gate.candidate_run_ids;
     store.put('studies', current);
     store.event('study.candidate_promoted', current.id, {
       previous_root_run_id: previousRoot,

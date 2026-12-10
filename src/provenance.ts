@@ -70,7 +70,14 @@ export function validateSpec(value: unknown): RunSpec {
   }
   if (s.split_role !== undefined && !['validation', 'holdout', 'test'].includes(s.split_role as string)) throw new Error('split_role must be validation, holdout, or test');
   if (s.eval_command !== undefined && (!Array.isArray(s.eval_command) || !s.eval_command.length || s.eval_command.some(x => typeof x !== 'string' || !x || x.includes('\0')))) throw new Error('eval_command must be a nonempty array of strings, with no NUL characters');
-  if (s.source_files !== undefined && (!Array.isArray(s.source_files) || !s.source_files.length || s.source_files.some(x => typeof x !== 'string' || !x))) throw new Error('source_files must be a nonempty string array');
+  if (s.source_files !== undefined) {
+    if (!Array.isArray(s.source_files) || !s.source_files.length || s.source_files.some(x => typeof x !== 'string' || !x)) throw new Error('source_files must be a nonempty string array');
+    for (const file of s.source_files as string[]) {
+      if (file.includes('\0') || isAbsolute(file) || file.includes('\\') || file.split('/').some(part => !part || part === '.' || part === '..') || file.split('/')[0] === '.mlstack') {
+        throw new Error('source_files must contain canonical project-relative paths outside .mlstack');
+      }
+    }
+  }
   if (s.artifacts !== undefined) {
     if (!Array.isArray(s.artifacts) || s.artifacts.length > artifactLimits.files || s.artifacts.some(x => typeof x !== 'string')) throw new Error('artifacts must be an array of at most 32 project-relative file paths');
     for (const file of s.artifacts as string[]) {

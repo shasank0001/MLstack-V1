@@ -79,6 +79,32 @@ export function gitStatusEntries(cwd: string, ignoreMlstack = true): GitStatusEn
   return entries;
 }
 
+/**
+ * List `.gitignore`-matched untracked files inside a worktree (`status === '!!'`).
+ * Prevents planted ignored artifacts (e.g. `__pycache__/*.pyc`, `.env`) from bypassing worktree locks.
+ */
+export function gitIgnoredEntries(cwd: string, ignoreMlstack = true): string[] {
+  const raw = git(cwd, ['status', '--porcelain=v1', '-z', '--ignored=matching', '-uall'], 5000);
+  const tokens = raw.split('\0');
+  const ignored: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (!token || token.length < 4) continue;
+    const status = token.slice(0, 2);
+    const filePath = token.slice(3);
+    const isRenameOrCopy = status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C';
+    if (isRenameOrCopy && i + 1 < tokens.length) {
+      i++;
+      continue;
+    }
+    if (status !== '!!') continue;
+    const clean = filePath.endsWith('/') ? filePath.slice(0, -1) : filePath;
+    if (ignoreMlstack && (clean === '.mlstack' || clean.startsWith('.mlstack/'))) continue;
+    ignored.push(clean);
+  }
+  return ignored;
+}
+
 export function assertCleanGitRepo(root: string): void {
   if (!isGitRepo(root)) {
     throw new Error('Autonomous study mode and git worktrees require a Git repository');

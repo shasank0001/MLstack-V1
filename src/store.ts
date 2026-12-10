@@ -1,9 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { exportLegacyResearchFromRecords } from './research.js';
-import type { Study, Run, Job, Project, Memory, EvalPeek, SplitRole } from './types.js';
+import { alive, identity } from './process.js';
+import type { Study, Run, Job, Project, Memory, EvalPeek, SplitRole, ProcessIdentity } from './types.js';
 
 export const now = () => new Date().toISOString();
 export const id = (prefix: string) => `${prefix}-${randomUUID().slice(0, 12)}`;
@@ -47,9 +48,42 @@ export function evalSplitKey(datasetVersion: string, splitDigest: string, splitR
   return createHash('sha256').update(JSON.stringify([datasetVersion, splitDigest, splitRole])).digest('hex');
 }
 
+function isSymlinkPath(filePath: string): boolean {
+  try {
+    return lstatSync(filePath).isSymbolicLink();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 function assertNotSymlink(filePath: string, label: string): void {
-  if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
+  if (isSymlinkPath(filePath)) {
     throw new Error(`${label} must be a regular file, not a symlink`);
+  }
+}
+
+function isStaleMigrationLock(lockPath: string): boolean {
+  try {
+    const raw = readFileSync(lockPath, 'utf8').trim();
+    if (raw) {
+      const parsed = JSON.parse(raw) as { owner?: ProcessIdentity | null; created_at?: string };
+      if (parsed.owner && typeof parsed.owner.pid === 'number') {
+        return !alive(parsed.owner);
+      }
+      if (parsed.created_at && Date.now() - Date.parse(parsed.created_at) > 60_000) {
+        return true;
+      }
+      return false;
+    }
+    // Empty file could be mid-write by another process; treat as stale only after 5s.
+    return Date.now() - statSync(lockPath).mtimeMs > 5_000;
+  } catch {
+    try {
+      return Date.now() - statSync(lockPath).mtimeMs > 5_000;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -61,8 +95,14 @@ function migrateLegacyStateToLedger(root: string, stateDir: string, legacyPath: 
     if (existsSync(ledgerPath)) return; // Another process completed migration.
     try {
       lockFd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(lockFd, JSON.stringify({ owner: identity(process.pid), created_at: now() }));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (isStaleMigrationLock(lockPath)) {
+        rmSync(lockPath, { force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) throw error;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
   }

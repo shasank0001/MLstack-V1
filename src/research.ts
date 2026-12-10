@@ -53,10 +53,14 @@ export function readLegacyMemoriesFromSqlite(dbPath: string): Memory[] {
 /** Export legacy v0.5 memory records and notes into research/legacy without overwriting user edits. */
 export function exportLegacyResearchFromRecords(root: string, stateDir: string, memories: Memory[]) {
   const folder = projectPath(root, 'research/legacy');
-  // Research paths may not redirect exports through a symlink/alias.
+  // Research paths may not redirect exports through a symlink/alias (including dangling symlinks).
   for (const part of ['research', 'research/legacy']) {
     const file = join(root, part);
-    if (existsSync(file) && lstatSync(file).isSymbolicLink()) throw new Error('Research export needs real project-local directories');
+    try {
+      if (lstatSync(file).isSymbolicLink()) throw new Error('Research export needs real project-local directories');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
   mkdirSync(folder, { recursive: true });
   const manifestPath = join(stateDir, 'research-export.json');

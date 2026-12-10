@@ -5,6 +5,8 @@
  */
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { stdin, stdout } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Store } from './src/store.js';
@@ -40,17 +42,17 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl study create --title <t> --hypothesis <h> [--mode interactive|autonomous] [--config <json>] [--root-run <id>]
   mlctl study list
   mlctl study show <study_id>
-  mlctl study approve <study_id>
+  mlctl study approve <study_id> [--yes]            (human TTY confirmation required)
   mlctl study adopt-baseline <study_id> --run <run_id>
   mlctl study propose-unlock <study_id> --patch <file> --reason <text> [--by <author>]
-  mlctl study approve-unlock <study_id>
+  mlctl study approve-unlock <study_id> [--yes]     (human TTY confirmation required)
   mlctl study reject-unlock <study_id> [--reason <text>]
   mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>]
   mlctl study prune <study_id> [--keep-top-k <k>] [--dry-run]
   mlctl study step <study_id> [--prompt]
   mlctl profile show
   mlctl run propose --study <study_id> --spec <file>
-  mlctl run approve <run_id>
+  mlctl run approve <run_id> [--yes]                (human TTY confirmation required)
   mlctl run launch <run_id>
   mlctl run show <run_id>
   mlctl runs [--study <study_id>] [--status <status>] [--limit <n>]
@@ -79,13 +81,53 @@ function parseIntFlag(value: string | undefined, label: string, min = 0): number
   return parsed;
 }
 
-export async function runMlctl(argv: string[]): Promise<{ code: number; output: unknown }> {
+export interface MlctlOptions {
+  confirm?: (message: string) => Promise<boolean>;
+}
+
+/**
+ * Enforce a human-approval boundary on `study approve`, `study approve-unlock`, and `run approve`.
+ * Non-interactive shells (such as external coding agents) fail closed unless an explicit
+ * host-provided confirmation callback or `MLSTACK_ALLOW_NON_INTERACTIVE_APPROVAL=1` + `--yes` is set.
+ */
+async function requireHumanApproval(
+  message: string,
+  yesFlag: boolean,
+  confirmOverride?: (message: string) => Promise<boolean>,
+): Promise<void> {
+  if (confirmOverride) {
+    if (!(await confirmOverride(message))) {
+      throw new Error('Human approval declined');
+    }
+    return;
+  }
+  if (stdin.isTTY && stdout.isTTY) {
+    if (yesFlag) return;
+    const rl = createInterface({ input: stdin, output: stdout });
+    try {
+      const answer = (await rl.question(`${message}\nType yes to approve: `)).trim().toLowerCase();
+      if (answer !== 'yes') throw new Error('Human approval declined');
+      return;
+    } finally {
+      rl.close();
+    }
+  }
+  if (yesFlag && process.env.MLSTACK_ALLOW_NON_INTERACTIVE_APPROVAL === '1') {
+    return;
+  }
+  throw new Error(
+    'Human approval requires an interactive terminal (TTY). Agents cannot self-approve studies, unlocks, or runs.',
+  );
+}
+
+export async function runMlctl(argv: string[], options: MlctlOptions = {}): Promise<{ code: number; output: unknown }> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
     options: {
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
+      yes: { type: 'boolean', short: 'y', default: false },
       project: { type: 'string' },
       study: { type: 'string' },
       title: { type: 'string' },
@@ -194,6 +236,12 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
           }
           case 'approve': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
+            const target = store.study(studyId);
+            await requireHumanApproval(
+              `Approve autonomous study ${studyId} (${target.title})?\nCommand: ${JSON.stringify(target.config?.command_template ?? [])}\nImmutable: ${JSON.stringify(target.config?.immutable_paths ?? [])}\nMutable: ${JSON.stringify(target.config?.mutable_paths ?? [])}\nCaps: max_runs=${target.config?.max_runs}, max_wall=${target.config?.max_wall_time_sec}s, max_total=${target.config?.max_total_wall_time_sec}s`,
+              values.yes,
+              options.confirm,
+            );
             return { code: 0, output: { study: approveAutonomousStudy(store, studyId) } };
           }
           case 'adopt-baseline': {
@@ -210,6 +258,12 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
           }
           case 'approve-unlock': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
+            const target = store.study(studyId);
+            await requireHumanApproval(
+              `Approve unlock for study ${studyId} (epoch ${(target.protocol_epoch ?? 1)} -> ${(target.protocol_epoch ?? 1) + 1})?\nReason: ${target.pending_unlock?.reason ?? 'none'}\nPatch: ${target.pending_unlock?.patch_path ?? 'none'} (sha256: ${target.pending_unlock?.patch_sha256 ?? 'none'})`,
+              values.yes,
+              options.confirm,
+            );
             return { code: 0, output: approveStudyUnlock(store, studyId) };
           }
           case 'reject-unlock': {
@@ -252,6 +306,12 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
           }
           case 'approve': {
             const runId = required(arg3 ?? values.run, '<run_id>');
+            const target = store.run(runId);
+            await requireHumanApproval(
+              `Approve run ${runId} (${target.spec.name})?\nCommand: ${JSON.stringify(target.spec.command)}\nTimeout: ${target.spec.timeout_seconds}s`,
+              values.yes,
+              options.confirm,
+            );
             return { code: 0, output: { run: approve(store, runId) } };
           }
           case 'launch': {

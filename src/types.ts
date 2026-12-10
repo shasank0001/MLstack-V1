@@ -68,6 +68,9 @@ export interface RunDiagnostics {
 export interface AutonomousStudyConfig {
   command_template: string[];
   eval_command_template?: string[];
+  metric?: string;
+  direction?: 'maximize' | 'minimize';
+  protocol?: Protocol;
   immutable_paths: string[];
   mutable_paths: string[];
   immutable_digest: string;
@@ -97,6 +100,8 @@ export interface Study {
   protocol_epoch?: number;
   base_ref?: string | null;
   root_run_id?: string | null;
+  adopted_baseline_run_id?: string | null;
+  baseline_run_ids?: string[] | null;
   config?: AutonomousStudyConfig | null;
   pending_unlock?: UnlockProposal | null;
 }
