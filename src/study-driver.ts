@@ -296,6 +296,7 @@ export async function runAutonomousStudyLoop(
   options: {
     maxIterations?: number;
     runIteration: (packet: StudyStatePacket) => Promise<void>;
+    waitForActiveRuns?: (activeRunIds: string[]) => Promise<void>;
   },
 ): Promise<AutonomousLoopResult> {
   const maxIter = Math.max(1, Math.min(100, options.maxIterations ?? 10));
@@ -303,7 +304,11 @@ export async function runAutonomousStudyLoop(
   let executed = 0;
 
   while (executed < maxIter) {
-    const packet = buildStudyStatePacket(store, studyId);
+    let packet = buildStudyStatePacket(store, studyId);
+    if (packet.next_action === 'awaiting_active_run' && options.waitForActiveRuns && packet.active_run_ids.length > 0) {
+      await options.waitForActiveRuns(packet.active_run_ids);
+      packet = buildStudyStatePacket(store, studyId);
+    }
     packets.push(packet);
     if (!packet.can_continue) {
       return {
@@ -316,6 +321,12 @@ export async function runAutonomousStudyLoop(
     }
     await options.runIteration(packet);
     executed += 1;
+    if (options.waitForActiveRuns) {
+      const after = buildStudyStatePacket(store, studyId);
+      if (after.next_action === 'awaiting_active_run' && after.active_run_ids.length > 0) {
+        await options.waitForActiveRuns(after.active_run_ids);
+      }
+    }
   }
 
   const finalPacket = buildStudyStatePacket(store, studyId);

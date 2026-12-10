@@ -135,7 +135,37 @@ export function agentTools(store: Store, confirm: Confirm, access: WorkflowAcces
             throw new Error(`Plan mode permits exact named Markdown planning documents and freeform research/**/*.md: ${allowed.join(', ')}`);
           }
         }
-        if (mutates && (rel === '.mlstack' || rel.startsWith('.mlstack/')) && !['.mlstack/project.md', '.mlstack/research.md'].includes(rel)) throw new Error('Structured MLStack state is read-only to coding tools. Use experiment/memory tools.');
+        if (mutates && (rel === '.mlstack' || rel.startsWith('.mlstack/')) && !['.mlstack/project.md', '.mlstack/research.md'].includes(rel)) {
+          // Permit act-mode edits strictly inside an unlaunched autonomous run's worktree on declared mutable_paths only.
+          let allowedWorktreeEdit = false;
+          if (access.mode === 'act' && rel.startsWith('.mlstack/worktrees/')) {
+            const parts = rel.split('/');
+            const wtRunId = parts[2];
+            const innerRel = parts.slice(3).join('/');
+            if (wtRunId && innerRel && parts[3] !== '.git') {
+              try {
+                const wtRun = store.run(wtRunId);
+                const wtStudy = store.study(wtRun.study_id);
+                if (
+                  wtStudy.mode === 'autonomous' &&
+                  wtStudy.config &&
+                  wtRun.status === 'approved' &&
+                  !store.jobFor(wtRun.id) &&
+                  wtRun.worktree_path === `.mlstack/worktrees/${wtRunId}` &&
+                  wtStudy.config.mutable_paths.some(p => {
+                    const clean = p.endsWith('/') ? p.slice(0, -1) : p;
+                    return innerRel === clean || innerRel.startsWith(`${clean}/`);
+                  })
+                ) {
+                  allowedWorktreeEdit = true;
+                }
+              } catch { /* Unknown run/study stays blocked. */ }
+            }
+          }
+          if (!allowedWorktreeEdit) {
+            throw new Error('Structured MLStack state is read-only to coding tools. Use experiment/memory tools.');
+          }
+        }
         // Pass the checked absolute path: the SDK expands @, ~, and file: inputs,
         // which must not reinterpret a project-local spelling after validation.
         if (base.name === 'read' && !existsSync(path)) throw new Error(`Path not found: ${file}`);
