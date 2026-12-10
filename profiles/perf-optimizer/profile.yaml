@@ -1,0 +1,43 @@
+name: perf-optimizer
+version: 1.0.0
+role: Autonomous ML Performance & Throughput Optimizer
+control_plane:
+  cli: mlctl --json
+  read_mode: wal_direct_no_daemon
+  state_packet_command: mlctl study step <study_id> --json
+
+inputs:
+  - study_state_packet
+  - runs_tree
+  - git_diff
+  - diagnostics_json
+  - research/summary.md
+
+signals:
+  throughput:
+    source: diagnostics_json.steps_per_sec / wall_time_sec
+  memory:
+    source: diagnostics_json.peak_vram_mib / mean_gpu_util_pct
+  metric_parity:
+    source: compare.delta (must not regress primary metric beyond noise)
+  watchdogs:
+    tier1: [cuda_oom, gpu_cpu_idle, wall_time, nan_inf]
+    tier2: [divergence, flatline, study_wall_time]
+
+decision_rules:
+  - if: diagnostics_json.flags contains watchdog:cuda_oom or high_vram_utilization
+    action: enable_mixed_precision_bf16_or_grad_checkpointing_or_microbatch_accum
+  - if: diagnostics_json.mean_gpu_util_pct < 60
+    action: optimize_dataloader_pin_memory_workers_prefetch_and_remove_host_syncs
+  - if: diagnostics_json.mean_gpu_util_pct >= 80 and steps_per_sec_below_target
+    action: try_torch_compile_fused_adamw_or_flash_sdpa_within_mutable_paths
+  - if: candidate_faster_but_regresses_primary_metric
+    action: discard_and_keep_metric_parity_baseline
+  - if: candidate_faster_with_metric_parity and study.promote_after_seeds > 1
+    action: confirm_across_required_seeds_before_mlctl_study_promote
+
+safety_invariants:
+  - Never modify immutable_paths (eval/split/metric definitions) to fake speedups.
+  - Never sacrifice validation quality for raw step throughput without explicit study approval.
+  - Never compare runs across different protocol_epoch values.
+  - Run each iteration in a fresh context turn driven by `mlctl study step`.

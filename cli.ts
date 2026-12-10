@@ -215,8 +215,8 @@ Use /models for provider choices; /skill:ml-research is bundled.\n\n`);
           if (selected.modeOnly) continue;
           line = workflowPrompt(selected);
         } else if (line.startsWith('/skill:')) {
-          const match = /^\/skill:(ml-research|researcher)(?:\s+([\s\S]*))?$/.exec(line);
-          if (!match) throw new Error('Only the bundled ml-research and researcher skills are available');
+          const match = /^\/skill:(ml-research|researcher|perf-optimizer|data-curator)(?:\s+([\s\S]*))?$/.exec(line);
+          if (!match) throw new Error('Only the bundled ml-research, researcher, perf-optimizer, and data-curator skills are available');
           line = workflowPrompt({ route: 'auto', mode: access.mode, request: match[2] || `Use the requested bundled ${match[1]} skill for this project context.` });
         } else if (line.startsWith('/')) {
           if (line === '/new') { session?.dispose(); session = undefined; fresh = true; stdout.write('The next message will start a fresh Pi session. Research records are retained.\n'); }

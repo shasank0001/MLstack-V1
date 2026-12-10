@@ -24,7 +24,7 @@ import {
 } from './src/study.js';
 import { applyRetentionPolicy } from './src/retention.js';
 import { buildStudyStatePacket } from './src/study-driver.js';
-import { loadResearcherProfile } from './src/profile.js';
+import { listProfiles, loadProfile } from './src/profile.js';
 import { inspectDataset } from './src/dataset-inspect.js';
 import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
 import { launch, requestCancellation, stopManagedRun } from './src/supervisor.js';
@@ -178,7 +178,8 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
     return { code: 0, output: result };
   }
   if (cmd === 'profile') {
-    if (sub === 'show' || !sub) return { code: 0, output: loadResearcherProfile() };
+    if (sub === 'list') return { code: 0, output: { profiles: listProfiles() } };
+    if (sub === 'show' || !sub) return { code: 0, output: loadProfile(arg3 ?? 'researcher') };
     throw new Error(`Unknown profile subcommand: ${sub}`);
   }
 

@@ -85,8 +85,8 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
         return { action: 'handled' };
       }
       if (event.text.startsWith('/skill:')) {
-        const match = /^\/skill:(ml-research|researcher)(?:\s+([\s\S]*))?$/.exec(event.text);
-        if (!match) { output('Only the bundled ml-research and researcher skills are available.'); return { action: 'handled' }; }
+        const match = /^\/skill:(ml-research|researcher|perf-optimizer|data-curator)(?:\s+([\s\S]*))?$/.exec(event.text);
+        if (!match) { output('Only the bundled ml-research, researcher, perf-optimizer, and data-curator skills are available.'); return { action: 'handled' }; }
         return { action: 'transform', text: workflowPrompt({ route: 'auto', mode: options.access.mode, request: match[2] || `Use the requested bundled ${match[1]} skill for this project context.` }), images: event.images };
       }
       // Native/registered slash commands are dispatched by Pi before this hook.

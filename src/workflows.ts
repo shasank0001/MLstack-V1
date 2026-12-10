@@ -10,6 +10,8 @@ export const planningDocuments = ['plan.md', 'docs/ml-project.md', 'docs/ml-repo
 export const bundledSkills = [
   { name: 'ml-research', path: join(skillsRoot, 'ml-research', 'SKILL.md'), references: ['define.md', 'onboard.md', 'experiment.md', 'review.md', 'resume.md', 'debugging.md'], extraFiles: [] as readonly string[] },
   { name: 'researcher', path: join(profilesRoot, 'researcher', 'SKILL.md'), references: [] as readonly string[], extraFiles: ['profile.yaml', 'AGENTS.md'] as readonly string[] },
+  { name: 'perf-optimizer', path: join(profilesRoot, 'perf-optimizer', 'SKILL.md'), references: [] as readonly string[], extraFiles: ['profile.yaml', 'AGENTS.md'] as readonly string[] },
+  { name: 'data-curator', path: join(profilesRoot, 'data-curator', 'SKILL.md'), references: [] as readonly string[], extraFiles: ['profile.yaml', 'AGENTS.md'] as readonly string[] },
 ] as const;
 
 export const workflowRoutes = [
