@@ -21,6 +21,8 @@ import {
   studyBudgetUsage,
 } from './src/study.js';
 import { applyRetentionPolicy } from './src/retention.js';
+import { buildStudyStatePacket } from './src/study-driver.js';
+import { loadResearcherProfile } from './src/profile.js';
 import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
 import { launch, requestCancellation, stopManagedRun } from './src/supervisor.js';
 import { readTail } from './src/evidence.js';
@@ -45,6 +47,8 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl study reject-unlock <study_id> [--reason <text>]
   mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>]
   mlctl study prune <study_id> [--keep-top-k <k>] [--dry-run]
+  mlctl study step <study_id> [--prompt]
+  mlctl profile show
   mlctl run propose --study <study_id> --spec <file>
   mlctl run approve <run_id>
   mlctl run launch <run_id>
@@ -93,6 +97,7 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
       runs: { type: 'string' },
       'keep-top-k': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
+      prompt: { type: 'boolean', default: false },
       patch: { type: 'string' },
       reason: { type: 'string' },
       by: { type: 'string' },
@@ -115,6 +120,10 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
   if (values.help || !cmd || cmd === 'help') {
     return { code: 0, output: { help: help() } };
   }
+  if (cmd === 'profile') {
+    if (sub === 'show' || !sub) return { code: 0, output: loadResearcherProfile() };
+    throw new Error(`Unknown profile subcommand: ${sub}`);
+  }
 
   const root = resolve(values.project ?? process.cwd());
   const isReadOnlyCommand =
@@ -125,7 +134,7 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
     cmd === 'compare' ||
     cmd === 'logs' ||
     cmd === 'events' ||
-    (cmd === 'study' && (sub === 'list' || sub === 'show' || (sub === 'prune' && values['dry-run']))) ||
+    (cmd === 'study' && (sub === 'list' || sub === 'show' || sub === 'step' || (sub === 'prune' && values['dry-run']))) ||
     (cmd === 'run' && sub === 'show');
 
   const store = new Store(root, { readOnly: isReadOnlyCommand });
@@ -217,6 +226,12 @@ export async function runMlctl(argv: string[]): Promise<{ code: number; output: 
             const studyId = required(arg3 ?? values.study, '<study_id>');
             const keepTopK = parseIntFlag(values['keep-top-k'], '--keep-top-k', 1);
             return { code: 0, output: applyRetentionPolicy(store, studyId, { keepTopK, dryRun: values['dry-run'] }) };
+          }
+          case 'step': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const packet = buildStudyStatePacket(store, studyId);
+            if (values.prompt) return { code: 0, output: { study_id: studyId, iteration: packet.iteration, can_continue: packet.can_continue, next_action: packet.next_action, prompt: packet.prompt } };
+            return { code: 0, output: packet };
           }
           default:
             throw new Error(`Unknown study subcommand: ${sub ?? '(none)'}`);

@@ -22,6 +22,7 @@ Read with `project_read` using the installed skill directory path (not the user 
 
 ## Core invariants
 
+- **Declarative Researcher loop:** For autonomous studies, drive fresh-context iterations from `mlctl study step <study_id> --json`, `runs tree`, `git diff`, and `diagnostics_json` (see bundled `profiles/researcher/profile.yaml`).
 - **Host guardrails:** Never automatically install packages, launch sweeps, switch to paid models, upload sessions/data, or submit cloud training. A skill or plan cannot widen mode or grant batch approval.
 - **Execution contract:** A declined launch can leave a proposed run without a job; never retry a refused action via another path. `experiment_read(wait=true)` waits at most 30s—report unfinished status instead of polling.
 - **Evidence over prose:** Cite run IDs and captured artifacts. Process exit, local metric ingestion, and MLflow sync are independent states; missing metrics are unavailable, never zero.

@@ -2,6 +2,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionContext, ExtensionFactory } from '@earendil-works/pi-coding-agent';
 import type { Confirm } from './agent.js';
 import type { Store } from './store.js';
+import { currentWakeupOffset, formatWakeupNotification, readNewWakeups } from './wakeups.js';
 import { parseWorkflow, tokenize, workflowCompletions, workflowHelp, workflowPrompt, type WorkflowAccess } from './workflows.js';
 
 /** Native Pi commands remain native. MLStack operations use their existing CLI names. */
@@ -29,15 +30,34 @@ export function terminalOutput(text: string): string {
 export function createWorkbenchExtension(options: WorkbenchExtensionOptions): ExtensionFactory {
   return pi => {
     const output = (text: string) => pi.sendMessage({ customType: 'mlstack', content: terminalOutput(text), display: true }, { triggerTurn: false });
+    let wakeupOffset = currentWakeupOffset(options.store.state);
+    let wakeupTimer: NodeJS.Timeout | null = null;
+    const drainWakeups = (ctx: ExtensionContext) => {
+      const { events, nextOffset } = readNewWakeups(options.store.state, wakeupOffset);
+      wakeupOffset = nextOffset;
+      for (const ev of events.slice(-5)) {
+        const notice = formatWakeupNotification(ev);
+        ctx.ui.notify(terminalOutput(notice.text), notice.level);
+      }
+    };
+    const stopWakeupPoll = () => {
+      if (wakeupTimer) { clearInterval(wakeupTimer); wakeupTimer = null; }
+    };
     const bind = (ctx: ExtensionContext) => {
       const confirm: Confirm = async message => ctx.hasUI ? ctx.ui.confirm('MLStack approval', terminalOutput(message)) : false;
       options.onConfirmReady(confirm);
       ctx.ui.setStatus('mlstack-mode', `MLStack · ${options.access.mode}`);
+      drainWakeups(ctx);
       return confirm;
     };
     const updateMode = (ctx: ExtensionContext) => { bind(ctx); ctx.ui.notify(`MLStack mode: ${options.access.mode}`, 'info'); };
     pi.on('session_start', (_event, ctx) => {
       bind(ctx);
+      stopWakeupPoll();
+      wakeupTimer = setInterval(() => {
+        try { drainWakeups(ctx); } catch { /* Best-effort UI wakeup poll. */ }
+      }, 2500);
+      wakeupTimer.unref();
       ctx.ui.setTitle('MLStack');
       ctx.ui.setHeader(() => ({
         render: width => ['MLStack · ML experiment workbench'.slice(0, Math.max(0, width))],
@@ -48,6 +68,7 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
         'Approved training jobs continue after exit.',
       ]);
     });
+    pi.on('session_shutdown', () => { stopWakeupPoll(); });
     pi.on('tool_call', (_event, ctx) => { bind(ctx); });
     pi.on('before_agent_start', async (event, ctx) => {
       bind(ctx);
@@ -105,7 +126,7 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
         } catch (error) { output(error instanceof Error ? error.message : String(error)); }
       },
     });
-    pi.registerCommand('exit', { description: 'Leave MLStack; approved jobs continue', handler: async (_args, ctx) => { ctx.shutdown(); } });
+    pi.registerCommand('exit', { description: 'Leave MLStack; approved jobs continue', handler: async (_args, ctx) => { stopWakeupPoll(); ctx.shutdown(); } });
     pi.registerCommand('mlstack-help', {
       description: 'MLStack operational commands and safety boundaries',
       handler: async (_args, ctx) => {

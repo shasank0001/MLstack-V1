@@ -1,0 +1,251 @@
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+import { Store } from './store.js';
+import { metricPoints, runDirectory } from './core.js';
+import { buildRunTree, type RunTreeNode } from './compare.js';
+import { studyBudgetUsage } from './study.js';
+import { readTail } from './evidence.js';
+import { projectPath } from './provenance.js';
+import type { EvalPeek, Run, RunDiagnostics, Study } from './types.js';
+
+export type StudyNextAction =
+  | 'ready_for_iteration'
+  | 'awaiting_active_run'
+  | 'paused_awaiting_unlock'
+  | 'needs_approval'
+  | 'budget_exhausted'
+  | 'study_inactive';
+
+export interface StudyStatePacket {
+  schema_version: 1;
+  iteration: number;
+  can_continue: boolean;
+  next_action: StudyNextAction;
+  next_action_reason: string;
+  study: {
+    id: string;
+    title: string;
+    hypothesis: string;
+    mode: string;
+    status: string;
+    protocol_epoch: number;
+    root_run_id: string | null;
+    base_ref: string | null;
+  };
+  locks_and_budget: {
+    command_template: string[];
+    eval_command_template: string[] | null;
+    immutable_paths: string[];
+    mutable_paths: string[];
+    max_runs: number;
+    runs_used: number;
+    runs_remaining: number;
+    max_wall_time_sec: number;
+    max_total_wall_time_sec: number;
+    wall_time_used_sec: number;
+    wall_time_remaining_sec: number;
+    promote_after_seeds: number;
+  } | null;
+  active_run_ids: string[];
+  best_run: {
+    id: string;
+    name: string;
+    metric: string;
+    value: number;
+    protocol_epoch: number;
+  } | null;
+  latest_run: {
+    id: string;
+    name: string;
+    status: Run['status'];
+    protocol_epoch: number;
+    final_value: number | null;
+    diagnostics: RunDiagnostics | null;
+    diff_excerpt: string | null;
+  } | null;
+  runs_tree: RunTreeNode[];
+  eval_peeks: EvalPeek[];
+  research_summary: string | null;
+  prompt: string;
+}
+
+function readBoundedResearchSummary(root: string, maxBytes: number): string | null {
+  try {
+    const p = projectPath(root, 'research/summary.md');
+    if (!existsSync(p) || lstatSync(p).isSymbolicLink() || !lstatSync(p).isFile()) return null;
+    const raw = readFileSync(p, 'utf8');
+    return raw.length > maxBytes ? `${raw.slice(0, maxBytes)}\n... [truncated]` : raw;
+  } catch {
+    return null;
+  }
+}
+
+function readBoundedDiff(store: Store, run: Run, maxBytes: number): string | null {
+  const dir = runDirectory(store, run.id);
+  const patchPath = run.diff_stats?.patch_path ? resolve(store.root, run.diff_stats.patch_path) : join(dir, 'diff.patch');
+  if (!patchPath.startsWith(dir + sep) || !existsSync(patchPath)) return null;
+  const tail = readTail(patchPath, maxBytes);
+  return tail.text || null;
+}
+
+function finalMetricValue(store: Store, run: Run): number | null {
+  if (run.ingestion !== 'complete') return null;
+  try {
+    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+    return pts.at(-1)?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>): string {
+  const lines: string[] = [
+    `# Autonomous Study Iteration #${packet.iteration} (${packet.study.id})`,
+    `Goal: ${packet.study.title} — ${packet.study.hypothesis}`,
+    `State: ${packet.next_action} (${packet.next_action_reason}) | Epoch: ${packet.study.protocol_epoch} | Parent root: ${packet.study.root_run_id ?? 'none'}`,
+  ];
+  if (packet.locks_and_budget) {
+    const b = packet.locks_and_budget;
+    lines.push(
+      `Budget: ${b.runs_remaining}/${b.max_runs} runs left, ${Math.round(b.wall_time_remaining_sec)}s/${b.max_total_wall_time_sec}s total wall time left (max ${b.max_wall_time_sec}s/run)`,
+      `Locks: mutable=[${b.mutable_paths.join(', ')}] | immutable=[${b.immutable_paths.join(', ')}] | command=${JSON.stringify(b.command_template)}`,
+    );
+  }
+  if (packet.best_run) {
+    lines.push(`Current best (epoch ${packet.best_run.protocol_epoch}): ${packet.best_run.id} (${packet.best_run.name}) ${packet.best_run.metric}=${packet.best_run.value}`);
+  }
+  if (packet.latest_run) {
+    const lr = packet.latest_run;
+    const flags = lr.diagnostics?.flags.length ? ` flags=[${lr.diagnostics.flags.join(',')}]` : '';
+    lines.push(`Latest run: ${lr.id} (${lr.name}) status=${lr.status} value=${lr.final_value ?? 'n/a'}${flags}`);
+  }
+  if (packet.eval_peeks.length > 0) {
+    lines.push(`Eval peeks: ${packet.eval_peeks.map(p => `${p.dataset_version}/${p.split_role}=${p.peek_count}`).join(', ')}`);
+  }
+  lines.push(
+    '',
+    'Instructions (fresh context turn — do not rely on prior chat history):',
+    '1. Inspect `runs_tree`, `latest_run.diagnostics`, `latest_run.diff_excerpt`, and `research_summary` in this packet.',
+    '2. Form ONE focused, falsifiable hypothesis modifying only `mutable_paths`.',
+    '3. Propose via `mlctl run propose --study <id> --spec <spec.json> --json`, edit only `mutable_paths` inside the returned worktree, and launch via `mlctl run launch <run_id> --json`.',
+    '4. Update `research/summary.md` concisely with the hypothesis and run ID. Never touch `immutable_paths` directly; use `mlctl study propose-unlock` if the evaluator/protocol itself is broken.',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Build a bounded, context-resetting per-iteration state packet for an autonomous (or interactive) study.
+ * Designed so iteration #25 stays as sharp and token-bounded as iteration #1 across Pi, Claude Code, and Codex.
+ */
+export function buildStudyStatePacket(
+  store: Store,
+  studyId: string,
+  options: { maxDiffBytes?: number; maxSummaryBytes?: number } = {},
+): StudyStatePacket {
+  const study: Study = store.study(studyId);
+  const currentEpoch = study.protocol_epoch ?? 1;
+  const maxDiffBytes = options.maxDiffBytes ?? 4000;
+  const maxSummaryBytes = options.maxSummaryBytes ?? 4000;
+
+  const studyRuns = store.list<Run>('runs').filter(r => r.study_id === studyId);
+  const activeRunIds = studyRuns.filter(r => r.status === 'active').map(r => r.id);
+  const usage = studyBudgetUsage(store, studyId);
+
+  let locksAndBudget: StudyStatePacket['locks_and_budget'] = null;
+  if (study.mode === 'autonomous' && study.config) {
+    const c = study.config;
+    locksAndBudget = {
+      command_template: c.command_template,
+      eval_command_template: c.eval_command_template ?? null,
+      immutable_paths: c.immutable_paths,
+      mutable_paths: c.mutable_paths,
+      max_runs: c.max_runs,
+      runs_used: usage.runs_used,
+      runs_remaining: Math.max(0, c.max_runs - usage.runs_used),
+      max_wall_time_sec: c.max_wall_time_sec,
+      max_total_wall_time_sec: c.max_total_wall_time_sec,
+      wall_time_used_sec: usage.total_wall_time_sec,
+      wall_time_remaining_sec: Math.max(0, Math.round((c.max_total_wall_time_sec - usage.total_wall_time_sec) * 100) / 100),
+      promote_after_seeds: c.promote_after_seeds ?? 1,
+    };
+  }
+
+  let nextAction: StudyNextAction = 'ready_for_iteration';
+  let nextReason = 'Ready for next hypothesis and run proposal.';
+  if (study.status === 'paused_awaiting_approval') {
+    nextAction = 'paused_awaiting_unlock';
+    nextReason = `Paused awaiting human unlock approval (${study.pending_unlock?.reason ?? 'unlock pending'}).`;
+  } else if (study.status && study.status !== 'active') {
+    nextAction = 'study_inactive';
+    nextReason = `Study status is ${study.status}.`;
+  } else if (study.mode === 'autonomous' && (!study.config?.approved_at || !study.config.approval_digest)) {
+    nextAction = 'needs_approval';
+    nextReason = 'Autonomous study requires study-level approval (`mlctl study approve`).';
+  } else if (activeRunIds.length > 0) {
+    nextAction = 'awaiting_active_run';
+    nextReason = `Active run(s) still running: ${activeRunIds.join(', ')}.`;
+  } else if (locksAndBudget && (locksAndBudget.runs_remaining <= 0 || locksAndBudget.wall_time_remaining_sec <= 0)) {
+    nextAction = 'budget_exhausted';
+    nextReason = `Study budget exhausted (runs_remaining=${locksAndBudget.runs_remaining}, wall_time_remaining_sec=${locksAndBudget.wall_time_remaining_sec}).`;
+  }
+
+  // Find best completed run in current protocol_epoch.
+  const epochCompleted = studyRuns
+    .filter(r => r.status === 'completed' && (r.protocol_epoch ?? 1) === currentEpoch)
+    .map(r => ({ run: r, val: finalMetricValue(store, r) }))
+    .filter((x): x is { run: Run; val: number } => x.val !== null);
+  let bestRun: StudyStatePacket['best_run'] = null;
+  if (epochCompleted.length > 0) {
+    const dir = epochCompleted[0]!.run.spec.direction;
+    epochCompleted.sort((a, b) => (dir === 'maximize' ? b.val - a.val : a.val - b.val));
+    const top = epochCompleted[0]!;
+    bestRun = {
+      id: top.run.id,
+      name: top.run.spec.name,
+      metric: top.run.spec.metric,
+      value: top.val,
+      protocol_epoch: top.run.protocol_epoch ?? 1,
+    };
+  }
+
+  const latest = studyRuns.at(-1) ?? null;
+  const latestRun: StudyStatePacket['latest_run'] = latest ? {
+    id: latest.id,
+    name: latest.spec.name,
+    status: latest.status,
+    protocol_epoch: latest.protocol_epoch ?? 1,
+    final_value: finalMetricValue(store, latest),
+    diagnostics: latest.diagnostics ?? null,
+    diff_excerpt: readBoundedDiff(store, latest, maxDiffBytes),
+  } : null;
+
+  const basePacket: Omit<StudyStatePacket, 'prompt'> = {
+    schema_version: 1,
+    iteration: usage.runs_used + 1,
+    can_continue: nextAction === 'ready_for_iteration',
+    next_action: nextAction,
+    next_action_reason: nextReason,
+    study: {
+      id: study.id,
+      title: study.title,
+      hypothesis: study.hypothesis,
+      mode: study.mode ?? 'interactive',
+      status: study.status ?? 'active',
+      protocol_epoch: currentEpoch,
+      root_run_id: study.root_run_id ?? null,
+      base_ref: study.base_ref ?? null,
+    },
+    locks_and_budget: locksAndBudget,
+    active_run_ids: activeRunIds,
+    best_run: bestRun,
+    latest_run: latestRun,
+    runs_tree: buildRunTree(store, studyId),
+    eval_peeks: store.listEvalPeeks(),
+    research_summary: readBoundedResearchSummary(store.root, maxSummaryBytes),
+  };
+
+  return {
+    ...basePacket,
+    prompt: renderFreshTurnPrompt(basePacket),
+  };
+}
