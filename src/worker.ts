@@ -17,7 +17,7 @@ import {
   evaluateTier2Watchdogs,
   readOutputBytes,
   readProcessGroupCpuTicks,
-  sampleGpuTelemetry,
+  sampleGpuTelemetryAsync,
 } from './watchdogs.js';
 import { computeAndSaveDiagnostics } from './diagnostics.js';
 import { dispatchAsyncSinks } from './telemetry-sink.js';
@@ -70,6 +70,8 @@ async function runPhase(
   const shouldSampleGpu = /^python(?:\d+(?:\.\d+)*)?$/.test(exeBase) || GPU_CAPABLE_LAUNCHERS.has(exeBase);
   let lastHeartbeatMs = phaseStartMs;
   let lastWatchdogCheckMs = phaseStartMs;
+  let watchdogInFlight = false;
+  let phaseDone = false;
 
   const child = spawn(command[0]!, command.slice(1), {
     cwd,
@@ -156,62 +158,79 @@ async function runPhase(
             return;
           }
 
-          // Run watchdogs & GPU telemetry on heartbeat cadence (2-5s) to keep WAL contention-free.
-          if (nowMs - lastWatchdogCheckMs >= heartbeatIntervalMs) {
+          // Run watchdogs & non-blocking GPU telemetry on heartbeat cadence (2-5s) to keep WAL contention-free.
+          if (!watchdogInFlight && nowMs - lastWatchdogCheckMs >= heartbeatIntervalMs) {
             lastWatchdogCheckMs = nowMs;
-            const gpuSample = shouldSampleGpu ? sampleGpuTelemetry(600) : null;
-            telemetry.record(gpuSample);
-            const livePoints = readLiveMetrics(store, run, jsonlPath);
-            const rawJsonl = existsSync(jsonlPath) ? readTail(jsonlPath, 32000).text : '';
-            const logTail = `${readTail(stdoutPath, 4000).text}\n${readTail(stderrPath, 4000).text}`;
-            const cpuTicks = child.pid ? readProcessGroupCpuTicks(child.pid) : null;
-            const outputBytes = readOutputBytes([stdoutPath, stderrPath, jsonlPath]);
+            watchdogInFlight = true;
+            const pids = child.pid ? groupMembers(child.pid).map(m => m.pid) : undefined;
+            void (async () => {
+              try {
+                if (phaseDone || stopReason) return;
+                const gpuSample = shouldSampleGpu ? await sampleGpuTelemetryAsync(600, pids) : null;
+                if (phaseDone || stopReason) return;
+                telemetry.record(gpuSample);
+                const livePoints = readLiveMetrics(store, run, jsonlPath);
+                const rawJsonl = existsSync(jsonlPath) ? readTail(jsonlPath, 32000).text : '';
+                const logTail = `${readTail(stdoutPath, 4000).text}\n${readTail(stderrPath, 4000).text}`;
+                const cpuTicks = child.pid ? readProcessGroupCpuTicks(child.pid) : null;
+                const outputBytes = readOutputBytes([stdoutPath, stderrPath, jsonlPath]);
+                const sampleNowMs = Date.now();
+                const sampleTotalElapsedSec = (sampleNowMs - executionStart) / 1000;
+                const samplePhaseElapsedSec = (sampleNowMs - phaseStartMs) / 1000;
 
-            const t1 = evaluateTier1Watchdogs({
-              elapsedSec: phaseElapsedSec,
-              timeoutSec: Math.max(1, timeoutSeconds - (phaseStartMs - executionStart) / 1000),
-              nowMs,
-              logTail,
-              rawMetricsJsonl: rawJsonl,
-              gpuSample,
-              cpuTicks,
-              outputBytes,
-              hasStepOne: livePoints.some(p => p.step >= 1),
-              idle: idleTracker,
-              config: wdConfig,
-            });
-            if (t1) {
-              stop(t1.reason, t1);
-              return;
-            }
+                const t1 = evaluateTier1Watchdogs({
+                  elapsedSec: samplePhaseElapsedSec,
+                  timeoutSec: Math.max(1, timeoutSeconds - (phaseStartMs - executionStart) / 1000),
+                  nowMs: sampleNowMs,
+                  logTail,
+                  rawMetricsJsonl: rawJsonl,
+                  gpuSample,
+                  cpuTicks,
+                  outputBytes,
+                  hasStepOne: livePoints.some(p => p.step >= 1),
+                  idle: idleTracker,
+                  config: wdConfig,
+                });
+                if (t1) {
+                  stop(t1.reason, t1);
+                  return;
+                }
 
-            if (!isEvalPhase) {
-              const studyWallSec = study.mode === 'autonomous' ? studyBudgetUsage(store, study.id).total_wall_time_sec : undefined;
-              const t2 = evaluateTier2Watchdogs({
-                points: livePoints,
-                primaryMetric: run.spec.metric,
-                direction: run.spec.direction,
-                baselinePoints,
-                studyWallTimeSec: studyWallSec,
-                maxTotalWallTimeSec: study.config?.max_total_wall_time_sec,
-                config: wdConfig,
-              });
-              if (t2) {
-                stop(t2.reason, t2);
-                return;
+                if (!isEvalPhase) {
+                  const studyWallSec = study.mode === 'autonomous' ? studyBudgetUsage(store, study.id).total_wall_time_sec : undefined;
+                  const t2 = evaluateTier2Watchdogs({
+                    points: livePoints,
+                    primaryMetric: run.spec.metric,
+                    direction: run.spec.direction,
+                    baselinePoints,
+                    studyWallTimeSec: studyWallSec,
+                    maxTotalWallTimeSec: study.config?.max_total_wall_time_sec,
+                    config: wdConfig,
+                  });
+                  if (t2) {
+                    stop(t2.reason, t2);
+                    return;
+                  }
+                }
+
+                if (sampleNowMs - lastHeartbeatMs >= heartbeatIntervalMs) {
+                  lastHeartbeatMs = sampleNowMs;
+                  const summary = telemetry.summary(livePoints, sampleTotalElapsedSec);
+                  store.transaction(() => {
+                    const current = store.job(jobId);
+                    if (!['queued', 'starting', 'running'].includes(current.status)) return;
+                    current.heartbeat_at = now();
+                    current.telemetry = summary;
+                    store.putJob(current);
+                  });
+                }
+              } catch (error) {
+                console.error(error);
+                stop('Supervisor state failure');
+              } finally {
+                watchdogInFlight = false;
               }
-            }
-
-            if (nowMs - lastHeartbeatMs >= heartbeatIntervalMs) {
-              lastHeartbeatMs = nowMs;
-              const summary = telemetry.summary(livePoints, totalElapsedSec);
-              store.transaction(() => {
-                const current = store.job(jobId);
-                current.heartbeat_at = now();
-                current.telemetry = summary;
-                store.putJob(current);
-              });
-            }
+            })();
           }
         } catch (error) { console.error(error); stop('Supervisor state failure'); }
       }, 500);
@@ -250,6 +269,7 @@ async function runPhase(
     }
     return { ...result, stopReason, watchdogTrigger };
   } finally {
+    phaseDone = true;
     if (pollTimer) clearInterval(pollTimer);
     if (escalation) clearTimeout(escalation);
     process.off('SIGTERM', onTerm);

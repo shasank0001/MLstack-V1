@@ -7,6 +7,8 @@ import { propose, approve, ingest, runDirectory } from '../src/core.js';
 import { launch } from '../src/supervisor.js';
 import { fixture, spec, settled } from './fixtures.js';
 
+process.env.MLSTACK_PYTHON = '/nonexistent/mlstack-artifacts-tests';
+
 function terminal(f: ReturnType<typeof fixture>, artifacts: string[] = []) {
   const run = propose(f.store, f.study.id, { ...spec(), artifacts });
   run.status = 'completed'; f.store.put('runs', run); mkdirSync(runDirectory(f.store, run.id), { recursive: true });

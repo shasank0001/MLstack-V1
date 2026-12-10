@@ -617,3 +617,44 @@ test('Pi autonomous runner, unlock/study modals, Researcher skill allowlist, mlc
     assert.equal(loopRes.stopped_reason, 'budget_exhausted');
   } finally { f.cleanup(); }
 });
+
+test('Tier 1 watchdogs ignore recovered CUDA OOM, non-loss null JSONL fields, and unrelated GPU processes', () => {
+  const idle = createIdleTracker(0);
+  // 1. Recoverable CUDA OOM followed by retry/step progress does not kill the run.
+  const recoveredOom = evaluateTier1Watchdogs({
+    elapsedSec: 20, timeoutSec: 600, nowMs: 20_000,
+    logTail: 'RuntimeError: CUDA out of memory. Tried to allocate 2 GiB\nCaught OOM, retrying with batch_size=16\nstep=5 train_loss=1.2',
+    rawMetricsJsonl: '', gpuSample: null, cpuTicks: 100, outputBytes: 200, hasStepOne: true, idle,
+  });
+  assert.equal(recoveredOom, null);
+
+  // 2. Non-loss null field in metrics.jsonl does not false-positive nan_inf, while null train_loss still triggers.
+  const benignNull = evaluateTier1Watchdogs({
+    elapsedSec: 20, timeoutSec: 600, nowMs: 20_000,
+    logTail: '', rawMetricsJsonl: '{"step":1,"metrics":{"note":null,"train_loss":0.5}}\n',
+    gpuSample: null, cpuTicks: 120, outputBytes: 250, hasStepOne: true, idle,
+  });
+  assert.equal(benignNull, null);
+  const lossNull = evaluateTier1Watchdogs({
+    elapsedSec: 20, timeoutSec: 600, nowMs: 20_000,
+    logTail: '', rawMetricsJsonl: '{"step":1,"metrics":{"train_loss":null}}\n',
+    gpuSample: null, cpuTicks: 120, outputBytes: 250, hasStepOne: true, idle,
+  });
+  assert.equal(lossNull?.code, 'nan_inf');
+
+  // 3. Unrelated process using GPU (process_on_gpu: false) does not mask a hung job from gpu_cpu_idle.
+  const idleGpu = createIdleTracker(0);
+  evaluateTier1Watchdogs({
+    elapsedSec: 10, timeoutSec: 600, nowMs: 10_000, logTail: '', rawMetricsJsonl: '',
+    gpuSample: { gpu_util_pct: 95, vram_used_mib: 4000, vram_total_mib: 8000, process_on_gpu: false },
+    cpuTicks: 50, outputBytes: 100, hasStepOne: true, idle: idleGpu,
+    config: { startup_grace_sec: 10, idle_window_sec: 100 },
+  });
+  const hung = evaluateTier1Watchdogs({
+    elapsedSec: 120, timeoutSec: 600, nowMs: 120_000, logTail: '', rawMetricsJsonl: '',
+    gpuSample: { gpu_util_pct: 95, vram_used_mib: 4000, vram_total_mib: 8000, process_on_gpu: false },
+    cpuTicks: 50, outputBytes: 100, hasStepOne: true, idle: idleGpu,
+    config: { startup_grace_sec: 10, idle_window_sec: 100 },
+  });
+  assert.equal(hung?.code, 'gpu_cpu_idle');
+});

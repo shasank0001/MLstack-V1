@@ -1,13 +1,33 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { now } from './store.js';
 import type { MetricPoint, TelemetrySummary, WatchdogConfig, WatchdogTrigger } from './types.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface GpuSample {
   gpu_util_pct: number;
   vram_used_mib: number;
   vram_total_mib: number;
+  /** When per-PID compute app query succeeds, indicates whether the managed process group owns a GPU context. */
+  process_on_gpu?: boolean;
+}
+
+function parseGpuCsv(out: string): GpuSample | null {
+  const trimmed = out.trim();
+  if (!trimmed) return null;
+  let maxUtil = 0;
+  let totalUsed = 0;
+  let totalCap = 0;
+  for (const line of trimmed.split('\n').filter(Boolean)) {
+    const [u, used, cap] = line.split(',').map(s => Number(s.trim()));
+    if (Number.isFinite(u)) maxUtil = Math.max(maxUtil, u!);
+    if (Number.isFinite(used)) totalUsed += used!;
+    if (Number.isFinite(cap)) totalCap += cap!;
+  }
+  return { gpu_util_pct: maxUtil, vram_used_mib: totalUsed, vram_total_mib: totalCap };
 }
 
 export function sampleGpuTelemetry(timeoutMs = 800): GpuSample | null {
@@ -16,18 +36,36 @@ export function sampleGpuTelemetry(timeoutMs = 800): GpuSample | null {
       'nvidia-smi',
       ['--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
       { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 16 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
-    ).trim();
-    if (!out) return null;
-    let maxUtil = 0;
-    let totalUsed = 0;
-    let totalCap = 0;
-    for (const line of out.split('\n').filter(Boolean)) {
-      const [u, used, cap] = line.split(',').map(s => Number(s.trim()));
-      if (Number.isFinite(u)) maxUtil = Math.max(maxUtil, u!);
-      if (Number.isFinite(used)) totalUsed += used!;
-      if (Number.isFinite(cap)) totalCap += cap!;
+    );
+    return parseGpuCsv(out);
+  } catch {
+    return null;
+  }
+}
+
+/** Non-blocking GPU telemetry sampler with optional per-process-group compute-app ownership check. */
+export async function sampleGpuTelemetryAsync(timeoutMs = 800, groupPids?: number[]): Promise<GpuSample | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'nvidia-smi',
+      ['--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 16 * 1024 },
+    );
+    const sample = parseGpuCsv(stdout);
+    if (!sample) return null;
+    if (groupPids && groupPids.length > 0) {
+      try {
+        const pidSet = new Set(groupPids);
+        const { stdout: appsOut } = await execFileAsync(
+          'nvidia-smi',
+          ['--query-compute-apps=pid', '--format=csv,noheader,nounits'],
+          { encoding: 'utf8', timeout: Math.min(timeoutMs, 500), maxBuffer: 16 * 1024 },
+        );
+        const activePids = appsOut.trim().split('\n').map(s => Number(s.trim())).filter(Number.isInteger);
+        sample.process_on_gpu = activePids.some(p => pidSet.has(p));
+      } catch { /* Compute-apps query is optional across drivers. */ }
     }
-    return { gpu_util_pct: maxUtil, vram_used_mib: totalUsed, vram_total_mib: totalCap };
+    return sample;
   } catch {
     return null;
   }
@@ -161,26 +199,53 @@ export interface Tier1Input {
 }
 
 const OOM_PATTERNS = [
-  /CUDA out of memory/i,
-  /torch\.OutOfMemoryError/i,
-  /OutOfMemoryError:\s*CUDA/i,
-  /CUDNN_STATUS_ALLOC_FAILED/i,
-  /HIP out of memory/i,
+  /CUDA out of memory/gi,
+  /torch\.OutOfMemoryError/gi,
+  /OutOfMemoryError:\s*CUDA/gi,
+  /CUDNN_STATUS_ALLOC_FAILED/gi,
+  /HIP out of memory/gi,
 ];
+
+const OOM_RECOVERY_PATTERN = /\b(?:recover(?:ed|ing)?|retrying|retry\s+with|reduced?\s+batch|batch_size\s*=|step\s*[=:]\s*\d+)\b/i;
 
 const NAN_INF_LOG_PATTERNS = [
   /\b(?:train_|val_|eval_)?loss\s*[=:]\s*(?:nan|inf|-inf)\b/i,
   /Metric\s+['"][^'"]+['"]\s+at step\s+\d+\s+is not finite/i,
 ];
 
-function jsonlLineHasNonFinite(trimmed: string): boolean {
-  if (/"value"\s*:\s*(?:null|NaN|Infinity|-Infinity|"NaN"|"Infinity"|"-Infinity")\b/i.test(trimmed)) {
-    return true;
-  }
-  if (/"metrics"\s*:\s*\{[^}]*:\s*(?:null|NaN|Infinity|-Infinity|"NaN"|"Infinity"|"-Infinity")\b/i.test(trimmed)) {
-    return true;
-  }
+const NON_FINITE_STRINGS = new Set(['nan', 'infinity', '-infinity', 'inf', '-inf']);
+
+function isLossLikeKey(name: string): boolean {
+  return /(?:^|_)(?:loss|nll|bpb|ppl|perplexity)(?:$|_)/i.test(name);
+}
+
+function isNonFiniteMetricValue(val: unknown, isLossKey: boolean): boolean {
+  if (typeof val === 'number') return !Number.isFinite(val);
+  if (typeof val === 'string') return NON_FINITE_STRINGS.has(val.trim().toLowerCase());
+  if (val === null) return isLossKey;
   return false;
+}
+
+function jsonlLineHasNonFinite(trimmed: string): boolean {
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+    if ('value' in obj && typeof obj.name === 'string') {
+      if (isNonFiniteMetricValue(obj.value, isLossLikeKey(obj.name))) return true;
+    }
+    if ('metrics' in obj && obj.metrics && typeof obj.metrics === 'object' && !Array.isArray(obj.metrics)) {
+      for (const [key, val] of Object.entries(obj.metrics as Record<string, unknown>)) {
+        if (isNonFiniteMetricValue(val, isLossLikeKey(key))) return true;
+      }
+    }
+    return false;
+  } catch {
+    // Bare Python NaN/Infinity/-Infinity tokens are invalid JSON; detect them directly.
+    if (/"value"\s*:\s*(?:NaN|Infinity|-Infinity)\b/i.test(trimmed)) return true;
+    if (/"metrics"\s*:\s*\{[^}]*:\s*(?:NaN|Infinity|-Infinity)\b/i.test(trimmed)) return true;
+    return false;
+  }
 }
 
 /** Tier 1 process-local watchdogs: OOM, NaN/Inf, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time. */
@@ -202,17 +267,30 @@ export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | nul
     };
   }
 
-  // 2. CUDA OOM detection
+  // 2. CUDA OOM detection (ignores historical OOM lines when logs show explicit recovery/step progress afterwards)
   if (oomEnabled && input.logTail) {
+    let lastMatchText: string | null = null;
+    let lastMatchEnd = -1;
     for (const re of OOM_PATTERNS) {
-      const m = input.logTail.match(re);
-      if (m) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(input.logTail)) !== null) {
+        const end = m.index + m[0].length;
+        if (end > lastMatchEnd) {
+          lastMatchEnd = end;
+          lastMatchText = m[0];
+        }
+      }
+    }
+    if (lastMatchText !== null) {
+      const trailingLog = input.logTail.slice(lastMatchEnd);
+      if (!OOM_RECOVERY_PATTERN.test(trailingLog)) {
         return {
           tier: 1,
           code: 'cuda_oom',
-          reason: `CUDA OOM detected in process logs: ${m[0]}`,
+          reason: `CUDA OOM detected in process logs: ${lastMatchText}`,
           triggered_at: now(),
-          evidence: { match: m[0] },
+          evidence: { match: lastMatchText },
         };
       }
     }
@@ -257,11 +335,16 @@ export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | nul
   // so an exiting worker never leaves lastCpuTicks artificially high and triggers false-positive idle kills.
   const cpuChanged = input.cpuTicks !== null && input.idle.lastCpuTicks !== null && input.cpuTicks !== input.idle.lastCpuTicks;
   const outputAdvanced = input.outputBytes > input.idle.lastOutputBytes;
-  const gpuActive = input.gpuSample !== null && input.gpuSample.gpu_util_pct > 2;
+  // When per-PID GPU ownership is known and false, unrelated processes on the GPU must not mask a hung job.
+  const gpuActive =
+    input.gpuSample !== null &&
+    input.gpuSample.gpu_util_pct > 2 &&
+    input.gpuSample.process_on_gpu !== false;
 
   if (input.idle.lastCpuTicks === null && input.cpuTicks !== null) {
     input.idle.lastCpuTicks = input.cpuTicks;
     input.idle.lastActiveAtMs = input.nowMs;
+    input.idle.lastOutputBytes = Math.max(input.idle.lastOutputBytes, input.outputBytes);
   } else if (cpuChanged || outputAdvanced || gpuActive) {
     input.idle.lastActiveAtMs = input.nowMs;
     if (input.cpuTicks !== null) input.idle.lastCpuTicks = input.cpuTicks;
