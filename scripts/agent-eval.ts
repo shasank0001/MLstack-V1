@@ -102,7 +102,7 @@ async function main() {
     await open();
     if (values.workflows) {
       const contextBefore = readFileSync(join(store.state, 'project.md'), 'utf8');
-      const counts = () => ['studies','runs','jobs','memories'].map(table => store.list(table as 'runs').length);
+      const counts = () => ['studies','runs','jobs'].map(table => store.list(table as 'runs').length);
       const before = counts();
       await turn('project-definition', 'Using the supplied README and code, summarize the goal, primary metric, first milestone and limitations of this synthetic CPU project. This is discussion only: do not save files or research records and do not execute anything. Do not invent a real-world deployment goal.');
       assert.deepEqual(counts(), before); assert.equal(approvals.length, 0);
@@ -130,7 +130,6 @@ async function main() {
     assert.ok(existsSync(join(root, 'research/learning-rate.md')));
     assert.match(readFileSync(join(root,'research/learning-rate.md'),'utf8'),new RegExp(baseline.id));
     assert.match(readFileSync(join(root,'research/learning-rate.md'),'utf8'),new RegExp(candidate.id));
-    assert.equal(store.list('memories').length,0,'research uses documents, not legacy memory');
     session!.dispose(); await open();
     const recalled = await turn('fresh-session-recall', 'What have we already tried, what did the actual measurements show, and do these two runs establish statistical significance? Use saved research/evidence. Do not execute anything.');
     assert.match(recalled, /0\.484375|48\.44/); assert.match(recalled, /0\.71875|71\.8/);

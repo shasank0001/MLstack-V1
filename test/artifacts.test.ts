@@ -53,7 +53,7 @@ test('missing or oversized selected outputs are capture errors independent of ex
 test('selected artifacts reject escapes, private state, ambiguous paths, directories and symlinks', () => {
   const f = fixture();
   try {
-    for (const file of ['../secret', '/etc/passwd', '.mlstack/state.sqlite', 'outputs/../secret', './secret', 'a//b', 'a\\b']) assert.throws(() => selectedArtifactPath(f.root, file), /Artifact/);
+    for (const file of ['../secret', '/etc/passwd', '.mlstack/ledger.db', 'outputs/../secret', './secret', 'a//b', 'a\\b']) assert.throws(() => selectedArtifactPath(f.root, file), /Artifact/);
     symlinkSync('/etc/passwd', join(f.root, 'secret')); assert.throws(() => selectedArtifactPath(f.root, 'secret'), /symlink/i);
     assert.throws(() => propose(f.store, f.study.id, { ...spec(), artifacts: ['secret'] }), /symlink/i);
     mkdirSync(join(f.root, 'outputs'));

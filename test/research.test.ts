@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixture } from './fixtures.js';
-import { remember } from '../src/core.js';
-import { researchIndex, exportLegacyResearch } from '../src/research.js';
+import { researchIndex, exportLegacyResearch, exportLegacyResearchFromRecords } from '../src/research.js';
+import type { Memory } from '../src/types.js';
 
 test('research discovery accepts freeform nested documents and observes changes without storing a second copy', () => {
   const f = fixture();
@@ -24,18 +24,16 @@ test('research discovery accepts freeform nested documents and observes changes 
 test('legacy export retains corrections/originals, is restartable and preserves user edits', () => {
   const f = fixture();
   try {
-    const old = remember(f.store, 'hypothesis', 'First hypothesis');
-    const current = remember(f.store, 'correction', 'The first hypothesis is unresolved', [], 'No run evidence yet', 'user', old.id);
-    const exported = exportLegacyResearch(f.store);
+    const old: Memory = { id: 'memory-old', kind: 'hypothesis', claim: 'First hypothesis', run_ids: [], limitations: '', author: 'user', status: 'superseded', superseded_by: 'memory-new', created_at: '2026-01-01T00:00:00.000Z' };
+    const current: Memory = { id: 'memory-new', kind: 'correction', claim: 'The first hypothesis is unresolved', run_ids: [], limitations: 'No run evidence yet', author: 'user', status: 'current', superseded_by: null, created_at: '2026-01-02T00:00:00.000Z' };
+    const exported = exportLegacyResearchFromRecords(f.root, f.store.state, [old, current]);
     assert.equal(exported.legacy_records, 2); assert.equal(exported.exported.length, 4);
-    assert.equal(f.store.memory(old.id).superseded_by, current.id);
     const path = exported.exported.find(file => file.includes(old.id))!;
     assert.match(readFileSync(join(f.root, path), 'utf8'), new RegExp(current.id));
-    assert.equal(exportLegacyResearch(f.store).exported.length, 0);
+    assert.equal(exportLegacyResearchFromRecords(f.root, f.store.state, [old, current]).exported.length, 0);
     writeFileSync(join(f.root, path), 'User reorganized this into ordinary research notes.');
-    assert.ok(exportLegacyResearch(f.store).preserved_edits.includes(path));
+    assert.ok(exportLegacyResearchFromRecords(f.root, f.store.state, [old, current]).preserved_edits.includes(path));
     assert.equal(readFileSync(join(f.root, path), 'utf8'), 'User reorganized this into ordinary research notes.');
-    assert.equal(f.store.list('memories').length, 2);
   } finally { f.cleanup(); }
 });
 

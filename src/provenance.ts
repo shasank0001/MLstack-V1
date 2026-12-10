@@ -61,7 +61,9 @@ export function validateSpec(value: unknown): RunSpec {
   const protocol = s.protocol as Record<string, unknown> | undefined;
   if (!protocol || ['dataset', 'split', 'evaluation'].some(k => protocol[k] !== null && typeof protocol[k] !== 'string')) throw new Error('protocol requires dataset, split, evaluation (strings or explicit null)');
   if (typeof s.timeout_seconds !== 'number' || !Number.isInteger(s.timeout_seconds) || s.timeout_seconds < 1 || s.timeout_seconds > 604800) throw new Error('timeout_seconds must be an integer between 1 and 604800');
-  for (const key of ['metrics_file', 'baseline_run_id']) if (s[key] !== undefined && (typeof s[key] !== 'string' || !s[key])) throw new Error(`${key} must be a nonempty string`);
+  for (const key of ['metrics_file', 'baseline_run_id', 'parent_run_id', 'split_digest']) if (s[key] !== undefined && (typeof s[key] !== 'string' || !s[key])) throw new Error(`${key} must be a nonempty string`);
+  if (s.split_role !== undefined && !['validation', 'holdout', 'test'].includes(s.split_role as string)) throw new Error('split_role must be validation, holdout, or test');
+  if (s.eval_command !== undefined && (!Array.isArray(s.eval_command) || !s.eval_command.length || s.eval_command.some(x => typeof x !== 'string' || !x || x.includes('\0')))) throw new Error('eval_command must be a nonempty array of strings, with no NUL characters');
   if (s.source_files !== undefined && (!Array.isArray(s.source_files) || !s.source_files.length || s.source_files.some(x => typeof x !== 'string' || !x))) throw new Error('source_files must be a nonempty string array');
   if (s.artifacts !== undefined) {
     if (!Array.isArray(s.artifacts) || s.artifacts.length > artifactLimits.files || s.artifacts.some(x => typeof x !== 'string')) throw new Error('artifacts must be an array of at most 32 project-relative file paths');
@@ -80,6 +82,10 @@ export function validateSpec(value: unknown): RunSpec {
     ...(s.artifacts ? { artifacts: s.artifacts as string[] } : {}),
     ...(s.source_files ? { source_files: s.source_files as string[] } : {}),
     ...(s.baseline_run_id ? { baseline_run_id: s.baseline_run_id as string } : {}),
+    ...(s.parent_run_id ? { parent_run_id: s.parent_run_id as string } : {}),
+    ...(s.eval_command ? { eval_command: s.eval_command as string[] } : {}),
+    ...(s.split_digest ? { split_digest: s.split_digest as string } : {}),
+    ...(s.split_role ? { split_role: s.split_role as 'validation' | 'holdout' | 'test' } : {}),
     ...(s.seed !== undefined ? { seed: s.seed as number } : {}),
   };
 }

@@ -102,7 +102,7 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
       else console.table(runs.map(run => ({ id: run.id, name: run.spec.name, kind: run.kind, status: run.status, metrics: run.ingestion, mlflow: run.mlflow ? 'synced' : run.mlflow_error ? 'error' : 'pending' })));
       return;
     }
-    case 'status': print({ project: store.project, path: store.root, studies: store.list('studies'), jobs: reconcile(store), runs: store.list('runs'), legacy_research_records: store.list('memories').length,
+    case 'status': print({ project: store.project, path: store.root, studies: store.list('studies'), jobs: reconcile(store), runs: store.list('runs'), eval_peeks: store.listEvalPeeks(),
       context_memory: getContextMemory(store).status(), research: researchIndex(store) }); return;
     case 'propose': {
       const spec = JSON.parse(readFileSync(resolve(required(v.spec, '--spec')), 'utf8'));

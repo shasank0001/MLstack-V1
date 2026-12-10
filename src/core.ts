@@ -2,26 +2,40 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, statS
 import { join, dirname, relative } from 'node:path';
 import { captureRunArtifacts, selectedArtifactPath } from './artifacts.js';
 import { Store, id, now } from './store.js';
-import { saveEvidence, readEvidence, readTail, evidenceState } from './evidence.js';
+import { saveEvidence, readEvidence } from './evidence.js';
 import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
-import type { Study, Run, RunSpec, MetricPoint, MetricsDocument, Memory, MemoryKind, EvidenceRef } from './types.js';
+import type { Study, Run, MetricPoint, MetricsDocument, SplitRole } from './types.js';
+
+export function inferSplitRole(split: string | null, explicit?: SplitRole): SplitRole {
+  if (explicit) return explicit;
+  if (split && /\b(test|holdout|heldout|final)\b/i.test(split)) return 'holdout';
+  return 'validation';
+}
 
 export function createStudy(store: Store, title: string, hypothesis: string): Study {
   if (!title.trim() || !hypothesis.trim()) throw new Error('Study title and hypothesis are required');
-  const study: Study = { id: id('study'), title, hypothesis, created_at: now() };
+  const study: Study = {
+    id: id('study'), title, hypothesis, created_at: now(),
+    mode: 'interactive', status: 'active', protocol_epoch: 1,
+    base_ref: null, root_run_id: null, config: null, pending_unlock: null,
+  };
   store.transaction(() => { store.put('studies', study); store.event('study.created', study.id, study); });
   return study;
 }
 export function propose(store: Store, studyId: string, input: unknown): Run {
-  store.study(studyId);
+  const study = store.study(studyId);
   const spec = validateSpec(input);
+  const parentId = spec.parent_run_id ?? spec.baseline_run_id ?? null;
   if (spec.baseline_run_id) store.run(spec.baseline_run_id);
+  if (spec.parent_run_id) store.run(spec.parent_run_id);
   for (const file of spec.artifacts ?? []) selectedArtifactPath(store.root, file);
   if (spec.metrics_file) projectPath(store.root, spec.metrics_file);
   const run: Run = {
     id: id('run'), study_id: studyId, kind: 'managed', spec, provenance: provenance(store.root, spec),
     status: 'proposed', ingestion: 'pending', ingestion_error: null, approval_digest: null, approved_at: null,
-    created_at: now(), mlflow: null, mlflow_error: null,
+    created_at: now(), parent_run_id: parentId, worktree_branch: null, worktree_path: null,
+    protocol_epoch: study.protocol_epoch ?? 1, diff_stats: null,
+    mlflow: null, mlflow_error: null,
   };
   store.transaction(() => { store.put('runs', run); store.event('run.proposed', run.id, run); });
   return run;
@@ -106,6 +120,12 @@ export function ingest(store: Store, runId: string): { status: string; points: n
       if (current.mlflow && current.metrics_evidence?.sha256 !== evidence.sha256) current.mlflow_error = 'Metric evidence changed; sync MLflow to publish the latest revision';
       current.metrics_evidence = evidence; current.ingestion = 'complete'; current.ingestion_error = null;
       store.put('runs', current); store.event('metrics.ingested', run.id, { points: doc.metrics.length, source: path });
+      const datasetVersion = current.spec.protocol.dataset;
+      const splitDigest = current.spec.split_digest ?? current.spec.protocol.split;
+      if (datasetVersion && splitDigest) {
+        const role = inferSplitRole(current.spec.protocol.split, current.spec.split_role);
+        store.recordEvalPeek(datasetVersion, splitDigest, role, current.id);
+      }
     });
     captureAfterIngest(store, run.id);
     return { status: 'complete', points: doc.metrics.length };
@@ -142,6 +162,11 @@ export function comparisonFacts(store: Store, leftId: string, rightId: string): 
     if (!a || !b) { missing = true; reasons.push(`Unknown ${field} identity`); }
     else if (a !== b) { mismatch = true; reasons.push(`Different ${field}: ${a} / ${b}`); }
   }
+  const leftEpoch = left.protocol_epoch ?? 1;
+  const rightEpoch = right.protocol_epoch ?? 1;
+  if (leftEpoch !== rightEpoch) {
+    mismatch = true; reasons.push(`Different protocol_epoch: ${leftEpoch} / ${rightEpoch}`);
+  }
   if (left.spec.metric !== right.spec.metric || left.spec.direction !== right.spec.direction) {
     mismatch = true; reasons.push('Different primary metric or optimization direction');
   }
@@ -168,76 +193,4 @@ export function compare(store: Store, leftId: string, rightId: string): Comparis
   const result: Comparison = { id: id('comparison'), created_at: now(), ...comparisonFacts(store, leftId, rightId) };
   store.transaction(() => { store.put('comparisons', result); store.event('comparison.created', result.id, result); });
   return result;
-}
-const memoryKinds: MemoryKind[] = ['context', 'observation', 'hypothesis', 'finding', 'decision', 'correction', 'question'];
-function captureRunEvidence(store: Store, runId: string): EvidenceRef[] {
-  const run = store.run(runId); const refs: EvidenceRef[] = [];
-  if (run.ingestion === 'complete') {
-    const document = { schema_version: 1, metrics: metricPoints(store, run) };
-    refs.push(run.metrics_evidence ?? saveEvidence(store, runId, 'metrics', document));
-  }
-  const job = store.jobFor(runId);
-  if (job) refs.push(saveEvidence(store, runId, 'execution', job));
-  const dir = runDirectory(store, runId);
-  const logs = { stdout: readTail(join(dir, 'stdout.log')), stderr: readTail(join(dir, 'stderr.log')) };
-  if (logs.stdout.bytes || logs.stderr.bytes) refs.push(saveEvidence(store, runId, 'logs', logs));
-  const specFile = join(dir, 'spec.json');
-  if (existsSync(specFile)) refs.push(saveEvidence(store, runId, 'source', JSON.parse(readFileSync(specFile, 'utf8'))));
-  return refs;
-}
-export function remember(store: Store, kind: MemoryKind, claim: string, runIds: string[] = [], limitations = '', author = 'user', replaces?: string): Memory {
-  if (!memoryKinds.includes(kind) || !claim.trim()) throw new Error('A valid memory kind and nonempty claim are required');
-  runIds = [...new Set(runIds)];
-  const evidence = runIds.flatMap(key => captureRunEvidence(store, key));
-  if (['finding', 'observation'].includes(kind) && !evidence.length) throw new Error('Findings and observations require captured run evidence; use hypothesis for an untested claim');
-  const memory: Memory = { id: id('memory'), kind, claim, run_ids: runIds, evidence, limitations, author, status: kind === 'hypothesis' ? 'tentative' : 'current', superseded_by: null, created_at: now() };
-  store.transaction(() => {
-    const old = replaces ? store.memory(replaces) : undefined;
-    if (old?.status === 'superseded') throw new Error('That record has already been superseded; correct its current replacement');
-    store.put('memories', memory);
-    store.db.prepare('INSERT INTO memory_fts(id,claim,limitations) VALUES (?,?,?)').run(memory.id, claim, limitations);
-    store.event('memory.recorded', memory.id, memory);
-    if (old) {
-      old.status = 'superseded'; old.superseded_by = memory.id; store.put('memories', old);
-      store.event('memory.superseded', old.id, { replacement_id: memory.id });
-    }
-  });
-  return memory;
-}
-export interface MemoryView extends Memory {
-  evidence_checks: { artifact: string; state: 'verified' | 'missing' | 'changed' }[];
-  evidence_status: 'pinned' | 'unpinned' | 'requires_review';
-  newer_metric_evidence_runs: string[];
-  unavailable_run_ids: string[];
-}
-export function memoryView(store: Store, record: Memory): MemoryView {
-  const evidence_checks = (record.evidence ?? []).map(ref => ({ artifact: ref.artifact, state: evidenceState(store, ref) }));
-  const unavailable = new Set<string>();
-  const newer = (record.evidence ?? []).filter(ref => {
-    if (ref.kind !== 'metrics') return false;
-    try {
-      const current = store.run(ref.run_id).metrics_evidence;
-      return !!current && current.sha256 !== ref.sha256;
-    } catch { unavailable.add(ref.run_id); return false; }
-  }).map(ref => ref.run_id);
-  for (const key of record.run_ids) { try { store.run(key); } catch { unavailable.add(key); } }
-  return { ...record, evidence_checks,
-    evidence_status: unavailable.size || evidence_checks.some(ref => ref.state !== 'verified') ? 'requires_review' : evidence_checks.length ? 'pinned' : 'unpinned',
-    newer_metric_evidence_runs: [...new Set(newer)], unavailable_run_ids: [...unavailable] };
-}
-export function recall(store: Store, query: string): MemoryView[] {
-  const tokens = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 20) ?? [];
-  if (!tokens.length) return [];
-  const match = tokens.map(token => `"${token}"`).join(' OR ');
-  const rows = store.db.prepare('SELECT id FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT 20').all(match) as { id: string }[];
-  return rows.map(row => memoryView(store, store.memory(row.id))).sort((a, b) => Number(a.status === 'superseded') - Number(b.status === 'superseded'));
-}
-export function supersede(store: Store, oldId: string, replacementId: string): Memory {
-  return store.transaction(() => {
-    const old = store.memory(oldId); const replacement = store.memory(replacementId);
-    if (old.id === replacement.id || old.status === 'superseded' || replacement.status === 'superseded') throw new Error('Supersession needs distinct current records');
-    old.status = 'superseded'; old.superseded_by = replacement.id;
-    store.put('memories', old); store.event('memory.superseded', old.id, { replacement_id: replacement.id });
-    return old;
-  });
 }

@@ -18,10 +18,10 @@ test('model-controlled tools cannot approve themselves or bypass protected state
     await execute.execute('test', { action: 'start', run_id: run.id }, undefined, undefined, {} as never);
     assert.equal(f.store.run(run.id).status, 'proposed'); assert.equal(f.store.jobFor(run.id), undefined);
     const write = tools.find(t => t.name === 'project_write')!;
-    await assert.rejects(write.execute('test', { path: '.mlstack/state.sqlite', content: 'bad' }, undefined, undefined, {} as never), /read-only/);
+    await assert.rejects(write.execute('test', { path: '.mlstack/ledger.db', content: 'bad' }, undefined, undefined, {} as never), /read-only/);
     symlinkSync(f.store.state, join(f.root, 'state-alias'));
     // Path aliases must not permit edits to structured state.
-    await assert.rejects(write.execute('test', { path: 'state-alias/state.sqlite', content: 'bad' }, undefined, undefined, {} as never));
+    await assert.rejects(write.execute('test', { path: 'state-alias/ledger.db', content: 'bad' }, undefined, undefined, {} as never));
   } finally { f.cleanup(); }
 });
 
@@ -102,7 +102,7 @@ test('plan mode permits exact planning documents and proposals while blocking co
     symlinkSync(join(f.root, 'plan.md'), join(f.root, 'plan-alias.md'));
     mkdirSync(join(f.root, 'other'));
     symlinkSync(join(f.root, 'docs'), join(f.root, 'docs-alias'));
-    for (const path of ['model.py', 'README.md', './plan.md', 'other/../plan.md', join(f.root, 'plan.md'), 'plan-alias.md', 'docs-alias/ml-project.md', '.mlstack/state.sqlite']) {
+    for (const path of ['model.py', 'README.md', './plan.md', 'other/../plan.md', join(f.root, 'plan.md'), 'plan-alias.md', 'docs-alias/ml-project.md', '.mlstack/ledger.db']) {
       await assert.rejects(call('project_write', { path, content: '# Blocked' }), /exact named Markdown/);
       await assert.rejects(call('project_edit', { path, oldText: 'Plan', newText: 'Blocked' }), /exact named Markdown/);
     }
@@ -413,7 +413,7 @@ test('host context refresh discovers freeform research edits and memory changes 
     assert.match(second, /Prefer detailed explanations/); assert.doesNotMatch(second, /Prefer concise answers/);
     assert.match(second, /my-topic.md/);
     assert.doesNotMatch(second, /An ordinary note/, 'document bodies load on demand');
-    assert.equal(f.store.list('memories').length, 0);
+    assert.equal(f.store.list('studies').length, 1);
   } finally { f.cleanup(); }
 });
 

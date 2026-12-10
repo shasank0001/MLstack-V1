@@ -277,7 +277,7 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 
 ### v0.6 — Execution Control Plane, `mlctl --json` & Real-Repo Testbed
 
-- [ ] Migrate `.mlstack/state.sqlite` → `.mlstack/ledger.db` with `parent_run_id`, `worktree_branch`, `protocol_epoch`, eval-peek counter keyed to split identity (`dataset_version + split_digest`, never reset on `protocol_epoch` bump, tracking validation vs. holdout/test separately; noting ad-hoc `project_bash` runs bypass it), study lock/cap schema, and drop legacy `memories` FTS5 table *after* a one-time `export-research` migration step.
+- [x] Migrate `.mlstack/state.sqlite` → `.mlstack/ledger.db` with `parent_run_id`, `worktree_branch`, `protocol_epoch`, eval-peek counter keyed to split identity (`dataset_version + split_digest`, never reset on `protocol_epoch` bump, tracking validation vs. holdout/test separately; noting ad-hoc `project_bash` runs bypass it), study lock/cap schema, and drop legacy `memories` FTS5 table *after* a one-time `export-research` migration step.
 - [ ] Implement Interactive vs. Autonomous Study Mode, including adopting an interactive baseline run as a study root and enforcing a clean-repo / `mlstack/study-<id>-base` ref policy before creating worktrees.
 - [ ] Implement local git worktree isolation (`worktrees/RUN_ID`), symlinked read-only caches (datasets, HF cache, uv cache), isolated per-run outputs/checkpoints, and archived parent-child `git diff`.
 - [ ] Implement `immutable_paths` + `mutable_paths` pre-launch verifier (`git status --porcelain` + SHA-256 checks), two-phase `train → eval` execution, and CLI escape hatch (`propose-unlock` / `approve-unlock` with `protocol_epoch` bump).
