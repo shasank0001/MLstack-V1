@@ -74,7 +74,7 @@ function probeGpu(timeoutMs: number): {
     const csv = execFileSync(
       'nvidia-smi',
       ['--query-gpu=name,memory.total,driver_version,uuid', '--format=csv,noheader'],
-      { encoding: 'utf8', timeout: Math.max(200, Math.min(timeoutMs, 1500)), maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+      { encoding: 'utf8', timeout: Math.max(500, Math.min(timeoutMs, 5000)), maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     ).trim();
     if (!csv) return { available: false, driver_version: null, cuda_version: null, devices: [] };
     let driverVersion: string | null = null;
@@ -97,8 +97,10 @@ function probeGpu(timeoutMs: number): {
 
 /** Probe GPU/CUDA/driver, workspace lockfiles, and directly approved Python interpreter distributions. */
 export function captureTrainingEnvironment(command: string[], root: string, timeoutMs: number): Record<string, unknown> {
-  const gpu = probeGpu(timeoutMs);
   const lockfiles = probeLockfiles(root);
+  const executable = command[0] ?? '';
+  const isPython = /^python(?:\d+(?:\.\d+)*)?$/.test(executable.split('/').at(-1) ?? '');
+  const gpu = isPython ? probeGpu(timeoutMs) : { available: false, driver_version: null, cuda_version: null, devices: [] };
   const base = {
     command,
     platform: process.platform,
@@ -112,9 +114,8 @@ export function captureTrainingEnvironment(command: string[], root: string, time
     lockfiles,
     limitations: ['Installed distribution versions and lockfile hashes are not proof that the training script imported those exact packages.'],
   };
-  const executable = command[0] ?? '';
-  if (!/^python(?:\d+(?:\.\d+)*)?$/.test(executable.split('/').at(-1) ?? '')) {
-    const fingerprint = sha(JSON.stringify({ platform: base.platform, architecture: base.architecture, gpu, lockfiles }));
+  if (!isPython) {
+    const fingerprint = sha(JSON.stringify({ platform: base.platform, architecture: base.architecture, lockfiles }));
     return {
       ...base,
       environment_digest: fingerprint,

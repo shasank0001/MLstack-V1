@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **Pre-v0.6 v0.5 Audit & Polish complete** (86 passing tests, Opus 5.5 reviewed); **v0.6–v1.0 master plan locked** and ready for v0.6 execution. Last updated: 10 December 2026.
+Status: **v0.6 — Execution Control Plane, `mlctl --json` & Real-Repo Testbed complete** (91/91 passing tests, 0 skipped; validated on real RTX 5060 GPU PyTorch nanoGPT benchmark); ready for `v0.7`. Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
@@ -284,7 +284,15 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 - [x] Implement live `metrics.jsonl` streaming ingestion (backward-compatible with v0.5 `metrics.json`) + ~30-line zero-dependency Python helper (`mlstack_log.py`) for 3-line PyTorch onboarding.
 - [x] Replace hardcoded 6-package env probe with real GPU/CUDA/driver + `uv.lock`/`requirements` fingerprinting.
 - [x] Build the core `mlctl --json` CLI (`study`, `run`, `runs`, `tree`, `diff`, `compare`, `logs`, `cancel`, `status`, `events`) with daemon-independent WAL reads; in `mlctl compare`, report `lines_added`/`lines_removed` vs. `parent_run_id` on `mutable_paths` only (tie-breaker, ignoring whitespace/generated files) and deterministic statistics (`n`, paired/unpaired, fixed RNG seed, refuse cross-epoch comparisons, declare aggregation point, omit bootstrap CI when `n < 5`).
-- [ ] Validate end-to-end on a real 1–3 minute GPU PyTorch benchmark repository (e.g., CIFAR-10 / TinyStories / small nanoGPT).
+- [x] Validate end-to-end on a real 1–3 minute GPU PyTorch benchmark repository (e.g., CIFAR-10 / TinyStories / small nanoGPT).
+
+#### v0.6 Verification Notes (10 December 2026)
+
+- **Deterministic & integration suite:** `npm run check` and `npm test` pass **91/91** tests (0 failed, 0 skipped, including real local MLflow via `.venv/bin/python`, `state.sqlite → ledger.db` migration with one-time `export-research` before dropping `memories`/`memory_fts`, `eval_peeks`, autonomous study locks/caps/worktrees/two-phase `train → eval`/unlock escape hatch, `metrics.jsonl` streaming + `mlstack_log.py`, GPU/lockfile fingerprinting, and `mlctl --json` WAL reads + statistical `compare`).
+- **Real GPU PyTorch benchmark (`work/benchmarks/nanogpt-gpu`):** Validated end-to-end via `mlctl --json` on an NVIDIA GeForce RTX 5060 Laptop GPU (8151 MiB, driver `595.99.02`, CUDA `13.2`, PyTorch `2.8.0+cu128`) using TinyShakespeare char-level nanoGPT with symlinked read-only `datasets/`, locked `eval.py`, mutable `train.py`, two-phase `train.py → eval.py`, and 3-line `mlstack_log.py` streaming.
+  - Baseline (`lr=3e-4`, `n_embd=128`, 400 steps): `val_loss = 2.396075` (`val_bpb = 3.4568`, 6.1s on `cuda`).
+  - Candidate (`lr=1.5e-3`, `n_embd=192`, 600 steps, child of baseline): `val_loss = 1.68` (`delta = -0.716075`, mutable-only diff `+3/-3` lines on `train.py`, `n=1`, `paired=true`, `bootstrap_ci=null` omitted for `n < 5`, `eval_peeks=2`).
+  - Hardware validation caught a cold-GPU `nvidia-smi` wakeup timeout at 1500ms; increased `probeGpu` timeout cap to 5000ms.
 
 ### v0.7 — Zero-Token Watchdogs, Diagnostics & Async MLflow
 

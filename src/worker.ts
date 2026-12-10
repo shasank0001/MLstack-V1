@@ -131,7 +131,7 @@ async function main() {
     handles.push(openSync(join(dir, 'stdout.log'), 'a', 0o600), openSync(join(dir, 'stderr.log'), 'a', 0o600));
     if (store.job(jobId).cancel_requested) throw new Error('Cancelled before process launch');
     const executionStart = Date.now();
-    writeFileSync(join(dir, 'environment.json'), JSON.stringify(captureTrainingEnvironment(run.spec.command, execCwd, Math.min(2000, run.spec.timeout_seconds * 500)), null, 2));
+    writeFileSync(join(dir, 'environment.json'), JSON.stringify(captureTrainingEnvironment(run.spec.command, execCwd, Math.min(5000, run.spec.timeout_seconds * 500)), null, 2));
     // The bounded probe is still an execution window: recheck approval/locks and cancellation
     // immediately before starting training, after any source or state changes during it.
     verifyPreLaunch();
