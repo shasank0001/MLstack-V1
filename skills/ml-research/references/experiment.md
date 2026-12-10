@@ -1,23 +1,21 @@
-# Controlled experiment proposals
+# Controlled Experiment Loop
 
-Use when choosing the next informative test. Read relevant prior runs and decisions before proposing another attempt. A proposal is not an approved launch; plan mode may create proposals and permitted named Markdown documents but cannot execute or mutate preference/context memory.
+Follow Karpathy `autoresearch`, Google's *Deep Learning Tuning Playbook*, and AIDE tree-search discipline: spend compute on insight, change one thing at a time, and keep the hypothesis trail durable.
 
-## Make the question answerable
+## Before proposing a run
 
-State the hypothesis, baseline evidence, controlled change, primary metric/direction, fixed evaluation, expected cost, and what result would change the next decision. Include command/config, source scope, timeout, available hardware, data/split/evaluation identities, and a stop condition where known. Keep unknown identities null rather than manufacturing compatibility. Distinguish a path/capture smoke test from a scientific comparison.
+Read prior runs and `research/**/*.md` to avoid repeating failed branches. State concisely:
+- **Parent run ID** (the best verified ancestor to branch from, not always the most recent run).
+- **Single controlled change** and falsifiable hypothesis.
+- **Fixed protocol:** same dataset, split, eval, and wall-clock budget. Keep unknown protocol fields `null`.
+- **Decision criterion:** what outcome keeps vs. discards the change.
 
-Choose the smallest experiment that distinguishes plausible explanations. An ablation isolates a mechanism; a parameter search selects a configuration; repeated seeds estimate training variability. They answer different questions. Avoid changing the dataset, optimizer, architecture, and evaluator together when attributing an effect to one of them.
+## Execution & iteration discipline
 
-## Match fairness to the claim
-
-A matched single change is useful for causal diagnosis. Comparing tuned systems may instead require a declared tuning protocol with appropriate search spaces, validation access, attempts, and compute/time budgets. Equal parameter values or an equal number of trials are not always fair across different methods. Report the selection resources each method received and any material asymmetry; never silently give the favored method more validation looks. Keep final test data out of tuning.
-
-Predeclare useful stopping/selection rules when they affect interpretation. One seed may suffice for a cheap discriminator; it does not measure seed variability. Choose repetitions or example-level uncertainty analysis according to the intended claim and available evidence, not a mandatory universal run count.
-
-## Bound execution
-
-Propose an explicit number or range of attempts within the user's resource scope. Host timeouts do not enforce a GPU-memory, financial, or full-study budget. Never auto-launch a sweep or infer batch approval from a plan. Launch training, including diagnostics, only through existing managed execution in act mode with host approval. Changed source/config needs the applicable fresh approval.
-
-After an approved result, retain failed/inconclusive hypotheses and distinguish observed values from explanations. Choose the next action from the evidence; an exhausted budget is a valid stopping point.
-
-Source basis: [Google ML engineering rules](https://developers.google.com/machine-learning/guides/rules-of-ml) on sound infrastructure and useful baselines, adapted to MLStack's controlled local execution.
+- **One change at a time:** Do not bundle architecture, optimizer, data, and evaluator edits into one run.
+- **Watch moving targets:** After changing batch size, normalization, or architecture, re-verify coupled hyperparameters (learning rate, weight decay).
+- **Fast probes first:** Use short smoke runs to validate mechanics; never confuse a smoke pass with a scientific win.
+- **Greedy best-first branching:** Track parent-child outcomes in `research/` so you can backtrack to promising ancestors or combine near-misses instead of linear trial-and-error.
+- **Keep / discard + simplicity:** Advance only when the primary metric improves meaningfully (or matches with simpler code). Discard regressions and unnecessary complexity; log failed/crashed hypotheses so they are not retried.
+- **Approval & budget boundaries:** A proposal is not an approved launch; changed source or config requires fresh approval. Never auto-launch a sweep or infer batch approval from a plan. Host timeouts do not enforce GPU-memory, financial, or full-study budgets.
+- **Context hygiene:** Inspect captured metrics and bounded `experiment_read` log tails; never stream full training logs into context.

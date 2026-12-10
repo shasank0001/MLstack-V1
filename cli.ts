@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { Store } from './src/store.js';
-import { createStudy, propose, compare, remember, recall, supersede, ingest, runDirectory } from './src/core.js';
+import { createStudy, propose, compare, ingest, runDirectory } from './src/core.js';
 import { launch, reconcile, stopManagedRun } from './src/supervisor.js';
 import { inspectRuns } from './src/inspection.js';
 import { importMlflow, syncMlflow } from './src/mlflow.js';
@@ -16,7 +16,7 @@ import { captureRunArtifacts } from './src/artifacts.js';
 import { getContextMemory } from './src/memory.js';
 import { researchIndex, exportLegacyResearch } from './src/research.js';
 import { approveWithConfirmation, createWorkbenchAgent, workbenchContext, modelChoices, type Confirm } from './src/agent.js';
-import type { Run, Study, MemoryKind } from './src/types.js';
+import type { Run, Study } from './src/types.js';
 import { tokenize, parseWorkflow, workflowPrompt, workflowHelp, workflowCompletions, type WorkflowAccess } from './src/workflows.js';
 export { tokenize } from './src/workflows.js';
 
@@ -51,7 +51,6 @@ Without a command, opens the workbench. Commands work without model credentials.
   compare LEFT_RUN RIGHT_RUN                  Compare final primary metric snapshots
   inspect RUN_ID [RUN_ID]                     Read metrics, provenance, compatibility, and logs
   wait RUN_ID [--seconds 30]                  Wait briefly and read captured evidence
-  diagnose RUN_ID                            Evidence-inspection alias; the model diagnoses
   models                                     List configured model and free catalog choices
   memory status | list                        Inspect scoped local context memory
   memory search WORDS [--scope all|user|project]
@@ -59,9 +58,6 @@ Without a command, opens the workbench. Commands work without model credentials.
   memory forget ID --scope project|user       Forget a preference/context entry
   research                                   List freeform research Markdown documents
   export-research                            Export legacy research with original evidence links
-  remember --kind finding --claim TEXT --run ID  Legacy archive compatibility
-  recall WORDS                               Search the legacy research archive
-  supersede MEMORY_ID --replacement ID        Legacy research correction (archive compatibility)
   cancel RUN_ID [--yes]                       Approve cancellation of a managed job
   events                                     Show recent durable state events
   chat [--model PROVIDER/MODEL] [--plain]       Open Pi conversation and command interface
@@ -134,7 +130,7 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
       }, { refresh: v.refresh })); return;
     }
     case 'compare': print(compare(store, key(), required(p[2], 'second run ID'))); return;
-    case 'inspect': case 'diagnose': print(await inspectRuns(store, { run_ids: p.slice(1), logs: true })); return;
+    case 'inspect': print(await inspectRuns(store, { run_ids: p.slice(1), logs: true })); return;
     case 'wait': print(await inspectRuns(store, { run_ids: [key()], logs: true, wait_seconds: Number(v.seconds ?? 30) })); return;
     case 'models': print(await modelChoices(undefined, store.root)); return;
     case 'research': print(researchIndex(store, 60)); return;
@@ -157,9 +153,6 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
       }
       return;
     }
-    case 'remember': print(remember(store, required(v.kind, '--kind') as MemoryKind, required(v.claim, '--claim'), v.run ?? [], v.limitations ?? '')); return;
-    case 'recall': print(recall(store, required(p.slice(1).join(' '), 'query'))); return;
-    case 'supersede': print(supersede(store, key(), required(v.replacement, '--replacement'))); return;
     case 'cancel': if (await approval(`Cancel the managed job for ${key()}?`)) print(await stopManagedRun(store, key())); else print({ status: 'declined' }); return;
     case 'events': print(store.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT 40').all()); return;
     default: throw new Error(`Unknown command: ${command}. Use --help.`);
@@ -177,7 +170,7 @@ async function plainWorkbench(store: Store, modelName?: string, fresh = false) {
   rl.on('SIGINT', stop);
   stdout.write(`\nMLStack · ${store.root}\nType /help for commands; /exit to leave. Training jobs continue after exit.\nChat starts in discuss mode (read-only). /ml lists workflows; /ml --act enables coding and approved execution.
 Mode applies to agent tools; operational slash commands remain explicit user actions.
-Use /models for provider choices; /skill:ml-project and /skill:ml-research are bundled.\n\n`);
+Use /models for provider choices; /skill:ml-research is bundled.\n\n`);
   try {
     while (!closed) {
       let line: string;
@@ -193,15 +186,13 @@ Use /models for provider choices; /skill:ml-project and /skill:ml-research are b
           if (selected.modeOnly) continue;
           line = workflowPrompt(selected);
         } else if (line.startsWith('/skill:')) {
-          const match = /^\/skill:(ml-project|ml-research)(?:\s+([\s\S]*))?$/.exec(line);
-          if (!match) throw new Error('Only the bundled ml-project and ml-research skills are available');
-          line = workflowPrompt({ route: match[1] === 'ml-project' ? 'define' : 'auto', mode: access.mode, request: match[2] || 'Use the requested bundled skill for this project context.' });
+          const match = /^\/skill:(ml-research)(?:\s+([\s\S]*))?$/.exec(line);
+          if (!match) throw new Error('Only the bundled ml-research skill is available');
+          line = workflowPrompt({ route: 'auto', mode: access.mode, request: match[2] || 'Use the requested bundled skill for this project context.' });
         } else if (line.startsWith('/')) {
           if (line === '/new') { session?.dispose(); session = undefined; fresh = true; stdout.write('The next message will start a fresh Pi session. Research records are retained.\n'); }
           else await execute(store, tokenize(line.slice(1)), confirm);
           continue;
-        } else {
-          line = workflowPrompt({ route: 'auto', mode: access.mode, request: line });
         }
         if (!session) {
           const created = await createWorkbenchAgent(store, confirm, fresh, modelName, undefined, access);

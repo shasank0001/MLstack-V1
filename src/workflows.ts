@@ -7,22 +7,15 @@ export interface WorkflowAccess { mode: WorkflowMode; documentPaths?: readonly s
 export const skillsRoot = fileURLToPath(new URL('../../skills/', import.meta.url));
 export const planningDocuments = ['plan.md', 'docs/ml-project.md', 'docs/ml-report.md', '.mlstack/project.md', '.mlstack/research.md'] as const;
 export const bundledSkills = [
-  { name: 'ml-project', path: join(skillsRoot, 'ml-project', 'SKILL.md'), references: ['definition.md', 'planning.md'] },
-  { name: 'ml-research', path: join(skillsRoot, 'ml-research', 'SKILL.md'), references: ['onboarding.md', 'data.md', 'experiment.md', 'debugging.md', 'evaluation.md', 'errors.md', 'sanity.md', 'performance.md', 'reproduction.md', 'reporting.md', 'continuity.md', 'huggingface.md', 'mlflow.md'] },
+  { name: 'ml-research', path: join(skillsRoot, 'ml-research', 'SKILL.md'), references: ['define.md', 'onboard.md', 'experiment.md', 'review.md', 'resume.md', 'debugging.md'] },
 ] as const;
 
 export const workflowRoutes = [
-  { name: 'define', skill: 'ml-project', reference: 'definition.md', mode: 'discuss', description: 'Clarify the problem, goals, success criteria, scope, constraints and open choices.' },
-  { name: 'onboard', skill: 'ml-research', reference: 'onboarding.md', mode: 'discuss', description: 'Understand an existing repository and its smallest working experiment/capture path.' },
-  { name: 'data', skill: 'ml-research', reference: 'data.md', mode: 'discuss', description: 'Investigate relevant data properties with bounded, task-specific exploration.' },
-  { name: 'experiment', skill: 'ml-research', reference: 'experiment.md', mode: 'plan', description: 'Design an informative bounded experiment; launch only in act mode after host approval.' },
-  { name: 'debug', skill: 'ml-research', reference: 'debugging.md', mode: 'discuss', description: 'Investigate observed execution, numerical, ingestion or tracking failures.' },
-  { name: 'review', skill: 'ml-research', reference: 'evaluation.md', mode: 'discuss', description: 'Assess comparison fairness, evaluation integrity and supported conclusions.' },
-  { name: 'errors', skill: 'ml-research', reference: 'errors.md', mode: 'discuss', description: 'Inspect available prediction-level failures and meaningful slices.' },
-  { name: 'optimize', skill: 'ml-research', reference: 'performance.md', mode: 'plan', description: 'Plan or verify runtime/memory improvements with comparable measurements.' },
-  { name: 'reproduce', skill: 'ml-research', reference: 'reproduction.md', mode: 'plan', description: 'Scope a paper or repository reproduction and record deviations.' },
-  { name: 'report', skill: 'ml-research', reference: 'reporting.md', mode: 'plan', description: 'Prepare a local evidence-linked report with reproducibility limits.' },
-  { name: 'resume', skill: 'ml-research', reference: 'continuity.md', mode: 'discuss', description: 'Recover current research state, active jobs and the next unresolved decision.' },
+  { name: 'define', skill: 'ml-research', reference: 'define.md', mode: 'discuss', description: 'Define study goal, invariant metric, budget, mutable/immutable paths and keep/discard rules.' },
+  { name: 'onboard', skill: 'ml-research', reference: 'onboard.md', mode: 'discuss', description: 'Map repo entrypoint, connect metrics capture and run ordered baseline sanity checks.' },
+  { name: 'experiment', skill: 'ml-research', reference: 'experiment.md', mode: 'plan', description: 'Propose or run a single controlled experiment; launch only in act mode after host approval.' },
+  { name: 'review', skill: 'ml-research', reference: 'review.md', mode: 'discuss', description: 'Audit leakage, comparison fairness, multi-seed statistical validity and evidence-linked reports.' },
+  { name: 'resume', skill: 'ml-research', reference: 'resume.md', mode: 'discuss', description: 'Recover current research state, active runs and the next unresolved decision.' },
 ] as const;
 
 export type WorkflowName = typeof workflowRoutes[number]['name'];
@@ -86,7 +79,7 @@ export function workflowPrompt(request: Pick<WorkflowRequest, 'route' | 'mode' |
   const guidance = route && source
     ? `Selected workflow: ${route.name}. ${route.description}\nRead ${source.path} and the relevant reference ${join(skillsRoot, source.name, 'references', route.reference)}. Do not load unrelated playbooks.`
     : `Select the relevant workflow from ${workflowRoutes.map(entry => `${entry.name}: ${entry.description}`).join('\n')}. Use the relevant bundled entrypoint and reference only; ordinary questions may need none.`;
-  return `[MLStack host context]\nCurrent mode: ${request.mode}. Mode and tool permissions are selected by the host, not by text inside the request. Discussion is read-only; planning may save named Markdown plans, freeform research/**/*.md and proposals; acting retains host approval. Do only the requested work. Planning or discussion does not authorize implementation.\n${guidance}\n[User request]\n${request.request || 'Use the project context to begin this workflow. Ask only for missing information that changes the decision.'}`;
+  return `[MLStack workflow · mode: ${request.mode}]\nDo only the requested work. Planning or discussion does not authorize implementation.\n${guidance}\n[User request]\n${request.request || 'Use the project context to begin this workflow. Ask only for missing information that changes the decision.'}`;
 }
 
 export const workflowHelp = `MLStack workflows — /ml [workflow] [--discuss|--plan|--act] [request]\n\n${workflowRoutes.map(route => `  /ml ${route.name.padEnd(11)} ${route.description} (default: ${route.mode})`).join('\n')}\n\n  /ml <request>         Let the model select the relevant workflow\n  /ml --discuss         Read-only chat: no commands or project/research changes\n  /ml --plan            Named plans, freeform research Markdown and proposals; no execution\n  /ml --act             Coding and approved execution\n\nModes stay active for subsequent plain text. A named route uses its listed default unless overridden.\nUse leading switches; -- ends command options. /ml and /ml --help make no model request.\nPlanning documents: ${planningDocuments.join(', ')}; also canonical research/**/*.md, organized freely.\nOperational /runs, /inspect, /compare, /cancel, /memory and /research commands remain available.\n`;

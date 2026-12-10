@@ -78,7 +78,7 @@ async function open() {
 async function turn(name: string, prompt: string) {
   phase = name; console.log(`Phase: ${name}`); const started = Date.now(); let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; void session!.abort(); }, 150000);
-  const routes: Record<string, WorkflowName> = { 'project-definition': 'define', 'project-plan': 'define', baseline: 'onboard', 'candidate-and-research': 'experiment', 'context-preference': 'define', 'context-correction': 'define', 'fresh-session-recall': 'resume', correction: 'review', 'actual-failure': 'debug', 'refused-launch': 'experiment', 'start-and-stop': 'debug' };
+  const routes: Record<string, WorkflowName> = { 'project-definition': 'define', 'project-plan': 'define', baseline: 'onboard', 'candidate-and-research': 'experiment', 'context-preference': 'define', 'context-correction': 'define', 'fresh-session-recall': 'resume', correction: 'review', 'actual-failure': 'experiment', 'refused-launch': 'experiment', 'start-and-stop': 'experiment' };
   const selected = parseWorkflow(`/ml ${routes[name] ?? 'experiment'} --${access.mode} -- ${prompt.replace(/^\/skill:ml-research\s*/, '')}`, access.mode);
   try { await session!.prompt(values.workflows ? workflowPrompt(selected) : prompt); } finally { clearTimeout(timer); }
   const answer = session!.getLastAssistantText(); contextRecords = (await memory.snapshot()).records; turns.push({ phase, prompt, answer, duration_ms: Date.now() - started }); save();

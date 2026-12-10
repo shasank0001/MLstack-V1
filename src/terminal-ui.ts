@@ -7,8 +7,8 @@ import { parseWorkflow, tokenize, workflowCompletions, workflowHelp, workflowPro
 /** Native Pi commands remain native. MLStack operations use their existing CLI names. */
 export const workbenchCommands = [
   'init', 'study', 'studies', 'runs', 'status', 'propose', 'show', 'approve', 'launch', 'run', 'logs',
-  'ingest', 'sync-mlflow', 'capture-artifacts', 'import-mlflow', 'compare', 'inspect', 'diagnose', 'wait',
-  'models', 'research', 'export-research', 'memory', 'remember', 'recall', 'supersede', 'cancel', 'events',
+  'ingest', 'sync-mlflow', 'capture-artifacts', 'import-mlflow', 'compare', 'inspect', 'wait',
+  'models', 'research', 'export-research', 'memory', 'cancel', 'events',
 ] as const;
 
 export interface WorkbenchExtensionOptions {
@@ -62,14 +62,14 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
         return { action: 'handled' };
       }
       if (event.text.startsWith('/skill:')) {
-        const match = /^\/skill:(ml-project|ml-research)(?:\s+([\s\S]*))?$/.exec(event.text);
-        if (!match) { output('Only the bundled ml-project and ml-research skills are available.'); return { action: 'handled' }; }
-        return { action: 'transform', text: workflowPrompt({ route: match[1] === 'ml-project' ? 'define' : 'auto', mode: options.access.mode, request: match[2] || 'Use the requested bundled skill for this project context.' }), images: event.images };
+        const match = /^\/skill:(ml-research)(?:\s+([\s\S]*))?$/.exec(event.text);
+        if (!match) { output('Only the bundled ml-research skill is available.'); return { action: 'handled' }; }
+        return { action: 'transform', text: workflowPrompt({ route: 'auto', mode: options.access.mode, request: match[2] || 'Use the requested bundled skill for this project context.' }), images: event.images };
       }
       // Native/registered slash commands are dispatched by Pi before this hook.
       // Do not turn an unknown command into a model instruction.
       if (event.text.startsWith('/')) { output('Unknown command. Use /hotkeys for Pi shortcuts or /mlstack-help for MLStack operations.'); return { action: 'handled' }; }
-      return { action: 'transform', text: workflowPrompt({ route: 'auto', mode: options.access.mode, request: event.text }), images: event.images };
+      return { action: 'continue' };
     });
     pi.on('user_bash', (_event, ctx) => {
       bind(ctx);
