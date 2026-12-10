@@ -8,6 +8,11 @@ Always check [plan.md](plan.md) before starting substantial work — it holds th
 
 - **Commit early and often as you work.** Make small, focused commits for each coherent unit of change.
 
+## Delegation & Subagent Model Policy
+
+- For redundant or simple non-coding work (e.g., summarizing logs, repetitive bookkeeping, simple doc/checklist checks), delegate using the **GLM Flash** model through **Mistral Vibe**.
+- **Never use GLM Flash / Mistral Vibe for writing, editing, or reviewing code** — keep all code authoring and engineering work on the primary coding model.
+
 ## Commands
 
 ```bash
@@ -24,16 +29,17 @@ npm run demo           # Synthetic CPU PyTorch demo (output in work/demos/)
 
 | Path | Responsibility |
 | --- | --- |
-| `cli.ts` | CLI entrypoints, Pi terminal runtime (`createTerminalRuntime`), and `--plain` chat fallback |
+| `cli.ts`, `mlctl.ts` | Pi terminal runtime (`createTerminalRuntime`), `--plain` fallback, and agent-agnostic `mlctl --json` CLI |
 | `src/agent.ts` | 9 model tools, system prompt, host mode enforcement, skill read allowlist, model resolution |
 | `src/workflows.ts` | 5 core `/ml` routes (`define`, `onboard`, `experiment`, `review`, `resume`), mode parsing, skill manifest |
 | `src/terminal-ui.ts` | Pi extension hooks, slash commands, approval dialogs, bang-shell and session-import guards |
-| `src/core.ts`, `src/store.ts` | SQLite state, studies, run proposals/approvals, metrics validation, comparisons |
-| `src/provenance.ts`, `src/evidence.ts`, `src/artifacts.ts` | Source digests, immutable evidence artifacts, capture manifests, env probing |
+| `src/core.ts`, `src/store.ts` | SQLite `ledger.db` (WAL), studies, run proposals/approvals, metrics validation/JSONL, `eval_peeks`, comparisons |
+| `src/study.ts`, `src/worktree.ts`, `src/compare.ts` | Autonomous study mode, git worktree isolation, file-tier locks, unlock escape hatch, deterministic statistical `compare` |
+| `src/provenance.ts`, `src/evidence.ts`, `src/artifacts.ts` | Source digests, immutable evidence artifacts, capture manifests, GPU/lockfile env probing |
 | `src/inspection.ts` | Bounded run inspection, log tails, compatibility facts, read-only queries |
 | `src/memory.ts`, `src/research.ts` | Scoped local SQLite context memory (`user`/`project`) and freeform `research/**/*.md` discovery |
-| `src/supervisor.ts`, `src/worker.ts`, `src/process.ts` | Detached per-job supervisor, `/proc` PID-reuse-safe process identity and orphan stopping |
-| `src/mlflow.ts`, `python/` | Isolated MLflow sync/import adapter and pinned Python requirements |
+| `src/supervisor.ts`, `src/worker.ts`, `src/process.ts` | Detached per-job supervisor, two-phase `train → eval`, `/proc` PID-reuse-safe process identity and orphan stopping |
+| `src/mlflow.ts`, `python/` | Isolated MLflow sync/import adapter, `mlstack_log.py` helper, and pinned Python requirements |
 | `skills/ml-research/` | Bundled `SKILL.md` + 6 references (`define`, `onboard`, `experiment`, `review`, `resume`, `debugging`) |
 | `test/` | `node:test` unit, regression, and integration tests |
 | `docs/` | Detailed contracts (`metrics.md`, `workflows.md`, `artifacts.md`, `memory.md`, `validation.md`) |
