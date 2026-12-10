@@ -25,6 +25,7 @@ import {
 import { applyRetentionPolicy } from './src/retention.js';
 import { buildStudyStatePacket } from './src/study-driver.js';
 import { loadResearcherProfile } from './src/profile.js';
+import { inspectDataset } from './src/dataset-inspect.js';
 import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
 import { launch, requestCancellation, stopManagedRun } from './src/supervisor.js';
 import { readTail } from './src/evidence.js';
@@ -50,7 +51,9 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>]
   mlctl study prune <study_id> [--keep-top-k <k>] [--dry-run]
   mlctl study step <study_id> [--prompt]
-  mlctl profile show
+  mlctl profile show [name]
+  mlctl profile list
+  mlctl inspect <path> [--label <col>] [--no-cache]
   mlctl run propose --study <study_id> --spec <file>
   mlctl run approve <run_id> [--yes]                (human TTY confirmation required)
   mlctl run launch <run_id>
@@ -155,12 +158,24 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
       aggregation: { type: 'string' },
       seed: { type: 'string' },
       orphan: { type: 'boolean', default: false },
+      label: { type: 'string' },
+      'no-cache': { type: 'boolean', default: false },
     },
   });
 
   const [cmd, sub, arg3] = positionals;
   if (values.help || !cmd || cmd === 'help') {
     return { code: 0, output: { help: help() } };
+  }
+  if (cmd === 'inspect') {
+    const targetPath = required(sub, '<path>');
+    const root = resolve(values.project ?? process.cwd());
+    const result = inspectDataset(targetPath, {
+      projectRoot: root,
+      labelColumn: values.label,
+      noCache: values['no-cache'],
+    });
+    return { code: 0, output: result };
   }
   if (cmd === 'profile') {
     if (sub === 'show' || !sub) return { code: 0, output: loadResearcherProfile() };
