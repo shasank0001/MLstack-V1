@@ -1,5 +1,7 @@
 # Workflow source review
 
+> **Pre-v0.6 update (10 December 2026):** The v0.3 two-skill / 11-route / 15-reference bundle documented below has been consolidated into one bundled entry skill (`skills/ml-research/SKILL.md`), five core `/ml` routes (`define`, `onboard`, `experiment`, `review`, `resume`), and six focused references (including on-demand `debugging.md`). This record is retained as historical provenance for v0.3–v0.5.
+
 Reviewed 21–22 October 2026 for MLStack 0.3: a local Linux/PyTorch workbench using Pi, managed runs, structured metrics and durable research memory. This is a curation record for maintainers. It explains which ideas became local guidance, which require a future task, and which conflict with the application contract.
 
 The review covered project definition and planning, coding and testing, data work, experiment design, debugging, evaluation, performance, reproduction, reporting and research continuity. Earlier findings were followed by a final pass across primary maintainer sources. Selection was based on a concrete decision the guidance could improve, its local fit and its operational assumptions. A repository's popularity or an attractive skill catalog was not sufficient.

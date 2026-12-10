@@ -16,7 +16,7 @@ MLStack is a Linux experiment workbench built on [Pi](https://github.com/earendi
 - **Inspect the evidence:** compare compatible metrics, read logs, diagnose failures and capture selected output files.
 - **Keep useful context:** store preferences in scoped local memory and research reasoning in ordinary Markdown.
 
-MLStack provides eleven workflow routes, two bundled skills and nine model tools. It reuses Pi’s coding tools with project and mode checks. There is no embedding model, vector database or memory service to set up.
+MLStack provides five core workflow routes, one bundled skill (`ml-research` with six focused references) and nine model tools. It reuses Pi’s coding tools with project and mode checks. There is no embedding model, vector database or memory service to set up.
 
 ## Quick start
 
@@ -131,7 +131,7 @@ Approval covers the declared specification and source digest. A source change re
 | --- | --- |
 | [Provider configuration](docs/configuration.md) | Credentials, model selection and startup troubleshooting. |
 | [Terminal interface](docs/terminal-ui.md) | Pi UI commands, fresh conversations and interface boundaries. |
-| [Workflows and skills](docs/workflows.md) | Modes, eleven routes and the two bundled playbooks. |
+| [Workflows and skills](docs/workflows.md) | Modes, five core routes and the bundled research playbook. |
 | [Metrics format](docs/metrics.md) | JSON measurement contract and schema. |
 | [Artifacts and MLflow](docs/artifacts.md) | Capture limits, integrity checks, imports and publication retries. |
 | [Memory and research](docs/memory.md) | User/project scopes, corrections, forgetting and research files. |

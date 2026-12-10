@@ -1,6 +1,6 @@
 # ML workflows
 
-MLStack 0.4 provides one `/ml` command family backed by two reviewed skills. This guide is for someone working on a local ML repository who wants to choose the next useful investigation, save a plan, or execute approved work. Workflows use the existing nine tools; they do not add a second experiment runner.
+MLStack 0.5 provides one `/ml` command family backed by one reviewed skill (`ml-research`). This guide is for someone working on a local ML repository who wants to choose the next useful investigation, save a plan, or execute approved work. Workflows use the existing nine tools; they do not add a second experiment runner.
 
 ## Start with a question
 
@@ -16,7 +16,7 @@ Then enter:
 /ml help
 /ml define Help me choose a measurable goal and a simple baseline
 /ml onboard Find the documented training command and captured metrics
-/ml data What split or preprocessing risks can we establish from the code?
+/ml review What split or preprocessing risks can we establish from the code?
 ```
 
 `/ml help` displays the routes without contacting a model. In the CLI, `ml --help` returns before project-state initialization; an already opened workbench may have initialized its project state. Workflow requests open interactive chat and require a configured provider/model. At the command line, `ml` or `ml --help` also lists the workflows:
@@ -58,7 +58,7 @@ Use an explicit flag to select a mode:
 /ml --act
 ```
 
-Leading flags may appear before or after a named route, before the request text. Use `--` to end option parsing when the request begins with a literal flag. A mode-only request changes the mode without calling a provider. Explicit selections persist for subsequent plain chat and free-text `/ml` requests. A later named route uses its route default unless that request includes a mode flag. For example, after `/ml --act`, `/ml debug ...` selects discuss; `/ml --act debug ...` selects act.
+Leading flags may appear before or after a named route, before the request text. Use `--` to end option parsing when the request begins with a literal flag. A mode-only request changes the mode without calling a provider. Explicit selections persist for subsequent plain chat and free-text `/ml` requests. A later named route uses its route default unless that request includes a mode flag. For example, after `/ml --act`, `/ml review ...` selects discuss; `/ml --act review ...` selects act.
 
 The same in-memory conversation survives mode changes. Selecting act does not approve a command or a run. Commands, managed launches, and stops retain their existing human confirmation. Ordinary file changes in act mode follow the existing project-scoped coding rules.
 
@@ -68,19 +68,13 @@ Modes constrain agent tools after the project is opened. Opening the workbench c
 
 | Route | Default | Skill / reference | Use it to resolve |
 | --- | --- | --- | --- |
-| `/ml define` | discuss | `ml-project` / `definition.md` | Purpose, whether ML is needed, task, success criterion, baseline, scope and constraints |
-| `/ml onboard` | discuss | `ml-research` / `onboarding.md` | Existing repository entry point, environment and metrics capture path |
-| `/ml data` | discuss | `ml-research` / `data.md` | Relevant data suitability, splits, leakage, transformations and feature proposals |
-| `/ml experiment` | plan | `ml-research` / `experiment.md` | A bounded experiment with a baseline, useful measurement and next decision |
-| `/ml debug` | discuss | `ml-research` / `debugging.md` | An observed execution, numerical, ingestion or tracking failure |
-| `/ml review` | discuss | `ml-research` / `evaluation.md` | Fair comparisons, metric meaning, evidence gaps and supported conclusions |
-| `/ml errors` | discuss | `ml-research` / `errors.md` | Prediction-level failures and meaningful slices, when those artifacts exist |
-| `/ml optimize` | plan | `ml-research` / `performance.md` | Runtime/memory hypotheses and comparable, correct measurements |
-| `/ml reproduce` | plan | `ml-research` / `reproduction.md` | A paper/repository target, feasible scope, protocol and deviations |
-| `/ml report` | plan | `ml-research` / `reporting.md` | A local report linked to captured evidence and reproducibility limits |
-| `/ml resume` | discuss | `ml-research` / `continuity.md` | Relevant research documents, context memory, active jobs, prior decisions and the next uncertainty |
+| `/ml define` | discuss | `ml-research` / `define.md` | Study goal, invariant metric, baseline, scope boundary, budget and keep/discard rules |
+| `/ml onboard` | discuss | `ml-research` / `onboard.md` | Existing repository entry point, environment, metrics capture path and ordered sanity gates |
+| `/ml experiment` | plan | `ml-research` / `experiment.md` | A single controlled experiment with a baseline, useful measurement and next decision |
+| `/ml review` | discuss | `ml-research` / `review.md` | Leakage checks, comparison fairness, statistical validity and evidence-linked reports |
+| `/ml resume` | discuss | `ml-research` / `resume.md` | Relevant research documents, context memory, active jobs, prior decisions and the next uncertainty |
 
-The relevant skill entry point and reference load on demand. The `ml-project` skill also has `planning.md`; `ml-research` also has `sanity.md`, `huggingface.md`, and `mlflow.md` for relevant questions. These are supporting references, not additional routes. `/skill:ml-project` and `/skill:ml-research` remain available for direct invocation in chat, subject to the current mode.
+The `ml-research` entry point and relevant reference load on demand. `ml-research` also includes `debugging.md` as an on-demand reference for crashes, NaN/Inf, OOM, missing metrics, or dataloader stalls. `/skill:ml-research` remains available for direct invocation in chat, subject to the current mode.
 
 ## Work through an experiment
 
@@ -88,7 +82,7 @@ The relevant skill entry point and reference load on demand. The `ml-project` sk
 2. Use `/ml experiment` to propose the smallest informative comparison. If you request a saved plan, it can use `plan.md` or `docs/ml-project.md`; a managed run proposal can be saved without execution.
 3. Select `/ml --act experiment ...` when ready to implement or launch. Inspect the exact command, timeout and source scope in the approval request. Approve or decline through the host prompt.
 4. Inspect captured results with `/inspect RUN_ID`, `/wait RUN_ID --seconds 30`, or a workflow question. `/ml review` checks what the evidence supports. A failed process, missing metric file and failed MLflow synchronization are separate observations.
-5. Use `/ml report ...` to save an evidence-linked report or research document in plan mode. Findings belong in flexible research Markdown; preferences and stable project context belong in `memory`, whose mutations require act. A proposed experiment alone cannot support an observed result. Selected prediction/config/checkpoint files must be declared in `spec.artifacts` to join immutable capture; see [artifact capture](artifacts.md).
+5. Use `/ml --plan review ...` to save an evidence-linked report (`docs/ml-report.md`) or research document in plan mode. Findings belong in flexible research Markdown; preferences and stable project context belong in `memory`, whose mutations require act. A proposed experiment alone cannot support an observed result. Selected prediction/config/checkpoint files must be declared in `spec.artifacts` to join immutable capture; see [artifact capture](artifacts.md).
 
 Diagnostic training uses the managed runner too. Short approved checks use `project_bash`, with its existing timeout. A refused action must not be retried through a different tool. An accepted hypothesis or expected result is not an observed finding.
 
@@ -96,7 +90,7 @@ Diagnostic training uses the managed runner too. Short approved checks use `proj
 
 Preferences/context persist in scoped SQLite outside the project; research persists in `research/**/*.md`; execution records and captured artifacts persist under `.mlstack`. Before every user prompt, the host refreshes a small preference/context snapshot and bounded research index. Relevant document text is read on demand. `/ml resume` reconstructs useful context from these sources and experiment evidence; it does not recover an unsaved transcript. Workbench chat remains in memory during the application session, and `/new` clears it. Managed jobs continue after exit. See [memory and research](memory.md) for scopes, corrections, omission limits and legacy export.
 
-Only the two reviewed bundled skills and their manifest-listed references are enabled. External Pi skills, prompt templates, extensions and MCP connections are not automatically loaded. Project context files remain available. Source pages informed original local guidance; the application does not install or execute their instruction bundles.
+Only the reviewed bundled `ml-research` skill and its manifest-listed references are enabled. External Pi skills, prompt templates, extensions and MCP connections are not automatically loaded. Project context files remain available. Source pages informed original local guidance; the application does not install or execute their instruction bundles.
 
 The workflows add no automatic package installation, dataset publishing, credential setup, cloud training or uploads. Hugging Face and MLflow guidance applies only to a relevant user task, existing configuration and authorized access. The application remains a local workbench with approval controls, not a security sandbox or a compute quota manager.
 

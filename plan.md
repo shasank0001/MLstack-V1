@@ -1,30 +1,27 @@
 # MLStack — project plan and progress
 
-Status: Version 0.5 Pi terminal UI complete; 85 tests and the native terminal smoke check passed. Version 0.4 passed 77 tests, a CPU demonstration and an eleven-stage actual free-model workflow. Last updated: 24 October 2026.
+Status: **Pre-v0.6 v0.5 Audit & Polish complete** (86 passing tests, Opus 5.5 reviewed); **v0.6–v1.0 master plan locked** and ready for v0.6 execution. Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
 ## Project roadmap
 
-### Milestone 1 — Complete experiment workflow (initial prototype complete)
+### Completed: v0.1–v0.5 (Initial Prototype)
+Delivered a standalone Pi-based local experiment workbench (`study → proposal → approval → detached execution → metrics/artifacts → comparison → scoped memory`) with 85 passing tests and verified local MLflow sync.
 
-Deliver a standalone Pi-based application and demonstrate study → proposal → approval → persistent execution → metrics → comparison → remembered finding on one small PyTorch project.
+### Active: v0.6–v1.0 (Complete Single-Machine Workbench & Autonomous Study Loop)
+Evolve MLStack from a Pi-only interactive prototype into an **agent-agnostic single-machine ML experiment control plane** usable from both Pi Terminal UI and external coding agents (Claude Code, Codex, OpenCode) via `mlctl --json`, culminating in an end-to-end autonomous study loop validated on a real GPU PyTorch repository.
 
-Completion gate: close the client while an approved job runs, reconnect, inspect captured results, compare against a baseline, and retrieve the evidence-linked finding in a new session.
+- **`Pre-v0.6` — v0.5 Audit & Polish:** Audit all existing `v0.5` skills (2 entry skills + 15 reference playbooks), 11 workflow routes, Pi UI/mode friction, 9 agent tools, and legacy CLI/memory commands (`remember`/`recall`/`supersede`) to produce an explicit keep / condense / cut list before building `v0.6`.
+- **`v0.6` — Execution Control Plane, `mlctl --json` & Real-Repo Testbed:** `ledger.db` (parent-child run DAG, `protocol_epoch`, drop legacy `memories`), Interactive vs. Autonomous Study Mode, local git worktrees + symlinked read-only caches + parent `git diff`, `immutable_paths` (CLI escape hatch + epoch bump) & `mutable_paths`, two-phase `train → eval`, live `metrics.jsonl` streaming + tiny Python logger helper, real GPU/CUDA/lockfile fingerprinting, core `mlctl --json` CLI, and validation on a real 1–3 min GPU PyTorch benchmark.
+- **`v0.7` — Zero-Token Watchdogs, Diagnostics & Async MLflow:** Upgraded detached supervisor (2–5s heartbeats, NVML GPU util/VRAM + NaN/Inf/OOM/idle/divergence + opt-in 25% pruning), automatic `diagnostics_json`, `mlctl runs tree --json`, multi-seed promotion gate, checkpoint/worktree retention policy, and pluggable async telemetry sink (shipping async MLflow first).
+- **`v0.8` — Autonomous Study Driver & Core Agent Upgrade:** Context-resetting outer study loop (fresh turn per iteration with bounded state packet), consolidated 5 core workflows (`define`, `onboard`, `experiment`, `review`, `resume`), 1 rock-solid declarative `Researcher` profile backed by quantitative signals, and Pi UI wakeups via `.mlstack/wakeups.jsonl` / `events`.
+- **`v0.9 → v1.0` — `mlctl inspect`, Hardening & Final-Year Demo:** Fast-cached `mlctl inspect` (head 64 KB + tail 64 KB hash cache, <300 tokens), optional `Perf Optimizer` / `Data Curator` profiles if time permits, full real-repo autonomous study demo, and pre-recorded offline-replayable study evidence.
 
-### Milestone 2 — Reliability and research continuity (planned)
-
-- Harden crash/retry recovery and partial/malformed evidence ingestion.
-- Expand provenance and imported-run compatibility checks.
-- Improve corrections, supersession, scoped recall, and note revision/conflict handling.
-- Add configurable resource/concurrency policies and bounded batch approvals.
-
-### Milestone 3 — Debugging and representative-project validation (planned)
-
-- Validate diagnosis workflows against representative training and evaluation failures.
-- Improve optional instrumentation, monitoring, and terminal views.
-- Complete the broader V1 acceptance criteria across existing repositories.
-- Evaluate contextual memory against the SQLite/notes baseline before adopting another engine.
+### Deferred: v2.0 (Scale-Out & Multi-Agent Compute)
+- Simple zero-setup SSH runner for throwaway cloud GPUs.
+- Parallel multi-agent study scheduling (concurrent worktrees, GPU allocation, branch coordination) and `mlstackd` daemon only when multi-worker coordination requires it.
+- Persistent `mlworker`, Tailscale / `ssh -R`, HTTP `git bundle` transport, offline replay, W&B/Trackio sinks (v1.1+), and `error_slices`.
 
 ## Working scope
 
@@ -251,3 +248,67 @@ Preparation notes: used GitHub’s `create-readme` skill after source review, wi
 Final local preparation: fresh npm install, type-check, all 85 tests (zero skips), README init/status commands, staged link/credential checks and zero-vulnerability npm audit passed on 24 October 2026. Detailed scope is recorded in `docs/validation.md`.
 
 Published repository: https://github.com/shasank0001/MLstack-V1 — public, default branch `main`. Initial source commit `269bef7` was pushed and its remote hash and root contents verified. Local dependency environments, keys, scratch research and experiment state were retained outside Git. GitHub CI runs independently of the passing local clean-checkout checks. The project remains unlicensed by explicit user choice.
+
+---
+
+## Version 0.6 → 1.0 Master Plan — locked 10 December 2026
+
+### Core Architectural Decisions
+
+1. **Agent-agnostic control plane first (`mlctl --json`):** Worktrees, locks, ledger, watchdogs, and diagnostics live underneath the agent with zero LLM/Pi dependencies, so Pi, Claude Code, Codex, and OpenCode drive the exact same contract. Read-only `mlctl` commands always read `.mlstack/ledger.db` directly in WAL mode.
+2. **Interactive Mode vs. Autonomous Study Mode:**
+   - *Interactive Mode:* per-run approval, optional worktrees, no file locks (keeps day-to-day human work fast).
+   - *Autonomous Study Mode:* study-level approval, required git worktrees + symlinked read-only caches + parent `git diff`, file-tier locks (`immutable_paths` / `mutable_paths`), fixed command template, hard caps (`max_runs`, `max_wall_time_sec`, `max_total_wall_time_sec`), and full watchdogs. Autonomous studies can adopt an existing interactive baseline run as their root `parent_run_id`.
+3. **File-tier locks + CLI escape hatch + `protocol_epoch`:**
+   - Lock small eval/split scripts and manifests only (never multi-GB datasets).
+   - Support two-phase `train → eval` so locked evaluation runs in a separate process from mutable training code.
+   - Before every autonomous launch, verify `git status --porcelain` in the worktree (reject untracked files outside allowed outputs, reject edits outside `mutable_paths`, verify SHA-256 of every `immutable_paths` entry).
+   - Escape hatch is a CLI state machine usable by external agents and Pi alike: `mlctl study propose-unlock --patch ... --reason ...` (`paused_awaiting_approval`) → human approves via `mlctl study approve-unlock` (or Pi modal) → applies patch, bumps `protocol_epoch` / `immutable_digest`, and marks pre-fix vs. post-fix runs `not_directly_comparable`.
+4. **No `mlstackd` daemon in v1.0:** Keep v0.5's battle-tested detached per-job supervisor (`worker.ts`) with PID-reuse-safe `/proc` cleanup; relax heartbeat writes from 250ms to 2–5s so SQLite WAL (`busy_timeout=10000`, `BEGIN IMMEDIATE`) stays contention-free. Deliver Pi wakeups via `.mlstack/wakeups.jsonl` / `events` polling while Pi is open. Revisit `mlstackd` only in v2.0 for parallel/remote workers.
+5. **Opt-in 25% baseline pruning & safe GPU-idle detection:** Default auto-pruning only stops clear divergence, flatlining, NaN/Inf, OOM, or budget overruns; 25% baseline pruning is opt-in per study. Tier 1 GPU-idle watchdog requires a startup grace period before step 1, a configurable sustained window (default 180–300s), and confirmation that process CPU/stdout is also stalled.
+6. **Context-resetting autonomous study driver:** Each autonomous iteration runs in a fresh turn fed a bounded state packet (`study goal + locks/budget remaining + runs tree + latest diagnostics_json + latest git diff + research/summary.md`) so run #25 stays as sharp as run #1.
+7. **Explicit v1.0 cuts / deferrals:** Defer `mlstackd`, remote `mlworker` / Tailscale / `git bundle` / offline replay, parallel multi-agent scheduling, `max_cost_usd`, standalone `py-spy` profiler CLI, W&B/Trackio sinks (keep pluggable sink interface, ship async MLflow first), and `error_slices` until post-v1.0.
+
+### Pre-v0.6 — v0.5 Audit & Polish (Completed 10 December 2026)
+
+- [x] Audit `skills/ml-project/` and `skills/ml-research/` (all 15 reference playbooks): classified every file as keep / condense / cut and consolidated **17 files (6,161 words) → 1 entry skill (`skills/ml-research/SKILL.md`) + 6 lean references (`define`, `onboard`, `experiment`, `review`, `resume`, `debugging`) (1,839 words, 70% reduction)** incorporating Karpathy's `autoresearch`/`program.md` & Recipe, Google Brain's Deep Learning Tuning Playbook, AIDE/R&D-Agent patterns, Kapoor-Narayanan leakage checks, Dwork/Roelofs adaptive-overfitting guards, Bouthillier/Agarwal/Picard tiered comparison gates, and Anthropic's context-engineering / `prompt-audit` discipline.
+- [x] Audit `src/workflows.ts` and `src/terminal-ui.ts`: consolidated **11 workflow routes → 5 core routes** (`define`, `onboard`, `experiment`, `review`, `resume`), slimmed `workflowPrompt()`, and stopped wrapping ordinary non-`/ml` chat in forced workflow-selection prompts.
+- [x] Audit `src/agent.ts`, `cli.ts`, and `src/core.ts`: deduplicated `appendSystemPrompt`, removed dead legacy CLI/Pi slash commands (`remember`, `recall`, `supersede`, `diagnose` alias; internal `src/core.ts` archive compatibility retained until v0.6 drops `memories`), and kept the 9 model tools clean for v0.6.
+
+### v0.6 — Execution Control Plane, `mlctl --json` & Real-Repo Testbed
+
+- [ ] Migrate `.mlstack/state.sqlite` → `.mlstack/ledger.db` with `parent_run_id`, `worktree_branch`, `protocol_epoch`, eval-peek counter keyed to split identity (`dataset_version + split_digest`, never reset on `protocol_epoch` bump, tracking validation vs. holdout/test separately; noting ad-hoc `project_bash` runs bypass it), study lock/cap schema, and drop legacy `memories` FTS5 table *after* a one-time `export-research` migration step.
+- [ ] Implement Interactive vs. Autonomous Study Mode, including adopting an interactive baseline run as a study root and enforcing a clean-repo / `mlstack/study-<id>-base` ref policy before creating worktrees.
+- [ ] Implement local git worktree isolation (`worktrees/RUN_ID`), symlinked read-only caches (datasets, HF cache, uv cache), isolated per-run outputs/checkpoints, and archived parent-child `git diff`.
+- [ ] Implement `immutable_paths` + `mutable_paths` pre-launch verifier (`git status --porcelain` + SHA-256 checks), two-phase `train → eval` execution, and CLI escape hatch (`propose-unlock` / `approve-unlock` with `protocol_epoch` bump).
+- [ ] Implement live `metrics.jsonl` streaming ingestion (backward-compatible with v0.5 `metrics.json`) + ~30-line zero-dependency Python helper (`mlstack_log.py`) for 3-line PyTorch onboarding.
+- [ ] Replace hardcoded 6-package env probe with real GPU/CUDA/driver + `uv.lock`/`requirements` fingerprinting.
+- [ ] Build the core `mlctl --json` CLI (`study`, `run`, `runs`, `tree`, `diff`, `compare`, `logs`, `cancel`, `status`, `events`) with daemon-independent WAL reads; in `mlctl compare`, report `lines_added`/`lines_removed` vs. `parent_run_id` on `mutable_paths` only (tie-breaker, ignoring whitespace/generated files) and deterministic statistics (`n`, paired/unpaired, fixed RNG seed, refuse cross-epoch comparisons, declare aggregation point, omit bootstrap CI when `n < 5`).
+- [ ] Validate end-to-end on a real 1–3 minute GPU PyTorch benchmark repository (e.g., CIFAR-10 / TinyStories / small nanoGPT).
+
+### v0.7 — Zero-Token Watchdogs, Diagnostics & Async MLflow
+
+- [ ] Upgrade detached supervisor (`worker.ts`) to 2–5s heartbeats + embedded NVML GPU utilization, peak VRAM, and step/sec telemetry capture.
+- [ ] Implement Tier 1 process-local watchdogs (NaN/Inf loss, CUDA OOM, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time) and Tier 2 study watchdogs (clear divergence/flatlining, study `max_runs` / `max_total_wall_time_sec` caps, opt-in 25% baseline pruning).
+- [ ] Implement automatic post-run `diagnostics_json` (loss slopes, train/val gap, step throughput, peak VRAM) and compact `mlctl runs tree --json`.
+- [ ] Add optional multi-seed confirmation gate (`promote_after_seeds`) before promoting a candidate to the new parent baseline.
+- [ ] Add worktree & checkpoint disk retention policy (keep checkpoints for `baseline + top-K + latest`; prune losing worktrees after archiving diff, metrics, and diagnostics).
+- [ ] Refactor MLflow into a pluggable non-blocking async telemetry sink interface (shipping async MLflow in v1.0).
+
+### v0.8 — Autonomous Study Driver & Core Agent Upgrade
+
+- [ ] Build the context-resetting outer autonomous study loop (`mlctl study step` / Pi autonomous runner) with a compact per-iteration state packet usable by Pi, Claude Code, and Codex.
+- [ ] Replace static prose playbooks with a tight, progressive declarative `Researcher` profile (`profile.yaml` + `SKILL.md` + `AGENTS.md` shim) driven by `runs tree`, `git diff`, and `diagnostics_json` (building on the 5 core workflows consolidated in Pre-v0.6).
+- [ ] Wire compact watchdog & run-completion wakeups into Pi Terminal UI via `.mlstack/wakeups.jsonl` / `events`.
+
+### v0.9 → v1.0 — `mlctl inspect`, Hardening & Final-Year Demo
+
+- [ ] Implement fast-cached `mlctl inspect` in MLStack's isolated Python env (schema, nulls, cardinality, class balance, memory footprint, 3 sample rows in <300 tokens; cached by `realpath + size_bytes + mtime_ns + head 64 KB + tail 64 KB` hash).
+- [ ] Optionally add `Perf Optimizer` and `Data Curator` profiles once `Researcher` is proven on the real-repo benchmark.
+- [ ] Execute full real-repo autonomous study demo (including watchdog kill recovery and multi-seed winner) and archive an offline-replayable `.mlstack/ledger.db` demo bundle.
+
+### v2.0 — Remote Compute & Parallel Multi-Agent Studies (Deferred)
+
+- [ ] Zero-setup SSH runner for throwaway cloud GPUs.
+- [ ] Parallel multi-agent study scheduler (concurrent worktree/GPU allocation) and `mlstackd` coordinator daemon.
+- [ ] Persistent `mlworker`, Tailscale / `ssh -R`, HTTP `git bundle` transport, offline replay, W&B/Trackio sinks (v1.1+), and `error_slices`.
