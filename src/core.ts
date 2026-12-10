@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, statSync } from 'node:fs';
-import { join, dirname, relative } from 'node:path';
+import { join, dirname, relative, resolve } from 'node:path';
 import { captureRunArtifacts, selectedArtifactPath } from './artifacts.js';
 import { Store, id, now } from './store.js';
 import { saveEvidence, readEvidence } from './evidence.js';
@@ -56,14 +56,19 @@ export function assertApproval(store: Store, run: Run): void {
   if (executionDigest(run.spec, provenance(store.root, run.spec)) !== run.approval_digest) throw new Error('Source or run specification changed since approval. Approve the run again.');
 }
 export const runDirectory = (store: Store, runId: string) => join(store.state, 'runs', runId);
+export function runWorkspaceRoot(store: Store, run: Run): string {
+  return run.worktree_path ? resolve(store.root, run.worktree_path) : store.root;
+}
 export function metricsPath(store: Store, run: Run): string {
-  return run.spec.metrics_file ? projectPath(store.root, run.spec.metrics_file) : join(runDirectory(store, run.id), 'metrics.json');
+  const workspace = runWorkspaceRoot(store, run);
+  return run.spec.metrics_file ? projectPath(workspace, run.spec.metrics_file) : join(runDirectory(store, run.id), 'metrics.json');
 }
 export function snapshotSource(store: Store, run: Run): void {
+  const workspace = runWorkspaceRoot(store, run);
   const dest = join(runDirectory(store, run.id), 'source');
   for (const file of run.provenance?.files ?? []) {
-    const source = projectPath(store.root, file);
-    const target = join(dest, relative(store.root, source));
+    const source = projectPath(workspace, file);
+    const target = join(dest, relative(workspace, source));
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(source, target);
   }

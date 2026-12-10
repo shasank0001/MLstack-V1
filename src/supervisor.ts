@@ -1,9 +1,12 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Store, id, now } from './store.js';
 import { assertApproval, ingest, metricsPath, runDirectory } from './core.js';
+import { provenance, executionDigest } from './provenance.js';
+import { assertAutonomousStudyReady, verifyWorktreeLocks } from './study.js';
+import { archiveRunDiff, commitWorktreeSnapshot, gitRefExists } from './worktree.js';
 import { alive } from './process.js';
 import type { Job, ProcessIdentity } from './types.js';
 
@@ -15,7 +18,29 @@ export function launch(store: Store, runId: string): Job {
     if (duplicate) return duplicate;
     const run = store.run(runId);
     if (run.kind !== 'managed' || run.status !== 'approved') throw new Error('Approve this managed run before launching it');
-    assertApproval(store, run);
+    const study = store.study(run.study_id);
+    if (study.mode === 'autonomous') {
+      assertAutonomousStudyReady(store, study);
+      if (!run.worktree_path || !run.worktree_branch) {
+        throw new Error('Autonomous runs require an isolated git worktree');
+      }
+      const wtPath = resolve(store.root, run.worktree_path);
+      if (!existsSync(wtPath)) throw new Error(`Run worktree is missing: ${run.worktree_path}`);
+      verifyWorktreeLocks(study, wtPath);
+      let parentRef = study.base_ref!;
+      if (run.parent_run_id) {
+        const parent = store.run(run.parent_run_id);
+        if (parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+          parentRef = parent.worktree_branch;
+        }
+      }
+      commitWorktreeSnapshot(wtPath, run.id, study.config?.mutable_paths);
+      run.diff_stats = archiveRunDiff(store, run, parentRef, wtPath);
+      run.provenance = provenance(wtPath, run.spec);
+      run.approval_digest = executionDigest(run.spec, run.provenance);
+    } else {
+      assertApproval(store, run);
+    }
     if (existsSync(metricsPath(store, run))) throw new Error('Metrics output already exists. Use a new output path to avoid stale evidence.');
     const record: Job = { id: id('job'), run_id: runId, status: 'queued', worker: null, child: null, created_at: now(), started_at: null, finished_at: null, heartbeat_at: null, exit_code: null, signal: null, reason: null, cancel_requested: false };
     store.insertJob(record); run.status = 'active'; store.put('runs', run); store.event('job.queued', record.id, { run_id: runId });
