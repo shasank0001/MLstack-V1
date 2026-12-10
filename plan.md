@@ -282,7 +282,7 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 - [x] Implement local git worktree isolation (`worktrees/RUN_ID`), symlinked read-only caches (datasets, HF cache, uv cache), isolated per-run outputs/checkpoints, and archived parent-child `git diff`.
 - [x] Implement `immutable_paths` + `mutable_paths` pre-launch verifier (`git status --porcelain` + SHA-256 checks), two-phase `train → eval` execution, and CLI escape hatch (`propose-unlock` / `approve-unlock` with `protocol_epoch` bump).
 - [x] Implement live `metrics.jsonl` streaming ingestion (backward-compatible with v0.5 `metrics.json`) + ~30-line zero-dependency Python helper (`mlstack_log.py`) for 3-line PyTorch onboarding.
-- [ ] Replace hardcoded 6-package env probe with real GPU/CUDA/driver + `uv.lock`/`requirements` fingerprinting.
+- [x] Replace hardcoded 6-package env probe with real GPU/CUDA/driver + `uv.lock`/`requirements` fingerprinting.
 - [ ] Build the core `mlctl --json` CLI (`study`, `run`, `runs`, `tree`, `diff`, `compare`, `logs`, `cancel`, `status`, `events`) with daemon-independent WAL reads; in `mlctl compare`, report `lines_added`/`lines_removed` vs. `parent_run_id` on `mutable_paths` only (tie-breaker, ignoring whitespace/generated files) and deterministic statistics (`n`, paired/unpaired, fixed RNG seed, refuse cross-epoch comparisons, declare aggregation point, omit bootstrap CI when `n < 5`).
 - [ ] Validate end-to-end on a real 1–3 minute GPU PyTorch benchmark repository (e.g., CIFAR-10 / TinyStories / small nanoGPT).
 

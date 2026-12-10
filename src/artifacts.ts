@@ -38,16 +38,124 @@ export function selectedArtifactPath(root: string, file: string): string {
   return target;
 }
 
-/** Probe only a directly approved Python interpreter; never report the MLflow helper's environment. */
+const LOCKFILE_CANDIDATES = [
+  'uv.lock',
+  'pyproject.toml',
+  'requirements.txt',
+  'requirements-dev.txt',
+  'poetry.lock',
+  'Pipfile.lock',
+  'environment.yml',
+  'conda-lock.yml',
+];
+
+function probeLockfiles(root: string): { path: string; size_bytes: number; sha256: string }[] {
+  const found: { path: string; size_bytes: number; sha256: string }[] = [];
+  for (const name of LOCKFILE_CANDIDATES) {
+    const full = join(root, name);
+    if (!existsSync(full)) continue;
+    try {
+      const st = lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 8 * 1024 * 1024) continue;
+      const bytes = readFileSync(full);
+      found.push({ path: name, size_bytes: bytes.byteLength, sha256: sha(bytes) });
+    } catch { /* Ignore unreadable candidate lockfiles. */ }
+  }
+  return found;
+}
+
+function probeGpu(timeoutMs: number): {
+  available: boolean;
+  driver_version: string | null;
+  cuda_version: string | null;
+  devices: { name: string; memory_total: string; uuid: string }[];
+} {
+  try {
+    const csv = execFileSync(
+      'nvidia-smi',
+      ['--query-gpu=name,memory.total,driver_version,uuid', '--format=csv,noheader'],
+      { encoding: 'utf8', timeout: Math.max(200, Math.min(timeoutMs, 1500)), maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+    if (!csv) return { available: false, driver_version: null, cuda_version: null, devices: [] };
+    let driverVersion: string | null = null;
+    const devices = csv.split('\n').filter(Boolean).map(line => {
+      const [name = '', memory = '', driver = '', uuid = ''] = line.split(',').map(s => s.trim());
+      if (driver && !driverVersion) driverVersion = driver;
+      return { name, memory_total: memory, uuid };
+    });
+    let cudaVersion: string | null = null;
+    try {
+      const summary = execFileSync('nvidia-smi', [], { encoding: 'utf8', timeout: 800, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+      const match = summary.match(/CUDA Version:\s*([0-9.]+)/);
+      if (match?.[1]) cudaVersion = match[1];
+    } catch { /* Best-effort CUDA version extraction. */ }
+    return { available: devices.length > 0, driver_version: driverVersion, cuda_version: cudaVersion, devices };
+  } catch {
+    return { available: false, driver_version: null, cuda_version: null, devices: [] };
+  }
+}
+
+/** Probe GPU/CUDA/driver, workspace lockfiles, and directly approved Python interpreter distributions. */
 export function captureTrainingEnvironment(command: string[], root: string, timeoutMs: number): Record<string, unknown> {
-  const base = { command, platform: process.platform, architecture: process.arch, captured_at: now(), interpreter: null, packages: null, gpu: 'unknown', limitations: ['No runtime hardware telemetry or full dependency lock was captured.'] };
+  const gpu = probeGpu(timeoutMs);
+  const lockfiles = probeLockfiles(root);
+  const base = {
+    command,
+    platform: process.platform,
+    architecture: process.arch,
+    captured_at: now(),
+    interpreter: null,
+    packages: null,
+    installed_packages_count: null,
+    installed_packages_sha256: null,
+    gpu,
+    lockfiles,
+    limitations: ['Installed distribution versions and lockfile hashes are not proof that the training script imported those exact packages.'],
+  };
   const executable = command[0] ?? '';
-  if (!/^python(?:\d+(?:\.\d+)*)?$/.test(executable.split('/').at(-1) ?? '')) return { ...base, status: 'unknown', reason: 'Only direct Python commands support interpreter probing; shell/env launchers are not resolved.' };
-  const code = `import sys,json,platform,importlib.metadata as m\np={}\nfor name in ['torch','tensorflow','scikit-learn','numpy','pandas','mlflow']:\n try:p[name]=m.version(name)\n except m.PackageNotFoundError:pass\nprint(json.dumps({'interpreter':sys.executable,'python_version':sys.version,'platform':platform.platform(),'packages':p}))`;
+  if (!/^python(?:\d+(?:\.\d+)*)?$/.test(executable.split('/').at(-1) ?? '')) {
+    const fingerprint = sha(JSON.stringify({ platform: base.platform, architecture: base.architecture, gpu, lockfiles }));
+    return {
+      ...base,
+      environment_digest: fingerprint,
+      status: 'unknown',
+      reason: 'Only direct Python commands support interpreter probing; shell/env launchers are not resolved.',
+    };
+  }
+  const code = [
+    'import sys,json,platform,hashlib,importlib.metadata as m',
+    'dists=sorted({f"{(d.metadata[\'Name\'] or \'\').lower()}=={d.version}" for d in m.distributions() if d.metadata and d.metadata["Name"]})',
+    'digest=hashlib.sha256("\\n".join(dists).encode()).hexdigest()',
+    'key_names=["torch","torchvision","torchaudio","transformers","datasets","accelerate","triton","timm","scikit-learn","numpy","scipy","pandas","jax","tensorflow","mlflow"]',
+    'p={}',
+    'for name in key_names:',
+    ' try:p[name]=m.version(name)',
+    ' except m.PackageNotFoundError:pass',
+    'print(json.dumps({"interpreter":sys.executable,"python_version":sys.version,"platform":platform.platform(),"packages":p,"installed_packages_count":len(dists),"installed_packages_sha256":digest}))',
+  ].join('\n');
   try {
     const result = JSON.parse(execFileSync(executable, ['-c', code], { cwd: root, encoding: 'utf8', timeout: Math.max(1, Math.min(timeoutMs, 2000)), maxBuffer: 128 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }));
-    return { ...base, ...result, status: 'captured', limitations: [...base.limitations, 'Installed distribution versions are not proof that the training script used those frameworks.', 'The probe uses the same executable and inherited environment, but does not execute the training code or reproduce its interpreter flags/runtime environment changes.'] };
-  } catch (error) { return { ...base, status: 'unknown', reason: `Interpreter probe unavailable: ${error instanceof Error ? error.message.slice(0, 500) : String(error)}` }; }
+    const fingerprint = sha(JSON.stringify({
+      interpreter: result.interpreter,
+      python_version: result.python_version,
+      installed_packages_sha256: result.installed_packages_sha256,
+      gpu,
+      lockfiles,
+    }));
+    return {
+      ...base,
+      ...result,
+      environment_digest: fingerprint,
+      status: 'captured',
+      limitations: [
+        ...base.limitations,
+        'The probe uses the same executable and inherited environment, but does not execute the training code or reproduce its interpreter flags/runtime environment changes.',
+      ],
+    };
+  } catch (error) {
+    const fingerprint = sha(JSON.stringify({ platform: base.platform, architecture: base.architecture, gpu, lockfiles }));
+    return { ...base, environment_digest: fingerprint, status: 'unknown', reason: `Interpreter probe unavailable: ${error instanceof Error ? error.message.slice(0, 500) : String(error)}` };
+  }
 }
 
 export function readCaptureManifest(store: Store, run: Run): CaptureManifest | null {

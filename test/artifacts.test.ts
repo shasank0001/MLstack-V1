@@ -63,11 +63,23 @@ test('selected artifacts reject escapes, private state, ambiguous paths, directo
   } finally { f.cleanup(); }
 });
 
-test('environment capture uses the command interpreter and marks unsupported launchers unknown', () => {
+test('environment capture probes GPU/CUDA/driver, lockfiles, and interpreter distributions and marks unsupported launchers unknown', () => {
   const f = fixture();
   try {
+    writeFileSync(join(f.root, 'requirements.txt'), 'torch==2.8.0\n');
+    writeFileSync(join(f.root, 'uv.lock'), 'version = 1\n');
     const environment = captureTrainingEnvironment(['python3', 'model.py'], f.root, 1500);
-    assert.equal(environment.status, 'captured'); assert.match(String(environment.python_version), /3\./); assert.equal(environment.gpu, 'unknown');
+    assert.equal(environment.status, 'captured');
+    assert.match(String(environment.python_version), /3\./);
+    assert.equal(typeof environment.installed_packages_count, 'number');
+    assert.equal(typeof environment.installed_packages_sha256, 'string');
+    assert.equal(typeof environment.environment_digest, 'string');
+    const gpu = environment.gpu as { available: boolean; devices: unknown[] };
+    assert.equal(typeof gpu.available, 'boolean');
+    assert.ok(Array.isArray(gpu.devices));
+    const lockfiles = environment.lockfiles as { path: string; sha256: string }[];
+    assert.ok(lockfiles.some(l => l.path === 'uv.lock' && l.sha256.length === 64));
+    assert.ok(lockfiles.some(l => l.path === 'requirements.txt' && l.sha256.length === 64));
     assert.equal(captureTrainingEnvironment(['bash', '-lc', 'python model.py'], f.root, 1500).status, 'unknown');
     const run = terminal(f); ingest(f.store, run.id);
     assert.equal(readCaptureManifest(f.store, f.store.run(run.id))?.environment.status, 'unknown');
