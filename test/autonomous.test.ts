@@ -57,8 +57,8 @@ function gitFixture() {
     store,
     cleanup() {
       store.close();
-      rmSync(root, { recursive: true, force: true });
-      rmSync(cacheDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(cacheDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

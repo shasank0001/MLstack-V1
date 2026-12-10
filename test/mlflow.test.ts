@@ -9,14 +9,26 @@ import { propose, approve, metricPoints, ingest, runDirectory } from '../src/cor
 import { launch } from '../src/supervisor.js';
 import { syncMlflow, importMlflow } from '../src/mlflow.js';
 import { fixture, spec, settled } from './fixtures.js';
+import type { Store } from '../src/store.js';
 const python = process.env.MLSTACK_TEST_MLFLOW_PYTHON || (existsSync('.venv/bin/python') ? resolve('.venv/bin/python') : undefined);
+
+async function settledWithAsyncSink(store: Store, runId: string, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  await settled(store, runId, timeoutMs);
+  while (Date.now() < deadline) {
+    const run = store.run(runId);
+    if (run.sink_status?.mlflow?.status !== 'pending') return run;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  return store.run(runId);
+}
 
 test('real MLflow sync is retryable and imported runs retain external evidence without a managed job', { skip: !python, timeout: 120000 }, async () => {
   const f = fixture();
   process.env.MLSTACK_PYTHON = python;
   try {
     const run = propose(f.store, f.study.id, spec()); approve(f.store, run.id); launch(f.store, run.id);
-    const done = await settled(f.store, run.id, 60000);
+    const done = await settledWithAsyncSink(f.store, run.id, 60000);
     assert.equal(done.mlflow_error, null, done.mlflow_error ?? '');
     assert.ok(done.mlflow);
     const syncedAgain = await syncMlflow(f.store, run.id);
@@ -54,7 +66,7 @@ test('real MLflow preserves frozen artifact bytes, revisions changed outputs, an
   try {
     const run = propose(f.store, f.study.id, { ...spec(`const fs=require('node:fs');fs.writeFileSync('predictions.csv','truth,prediction\\n0,1\\n');fs.writeFileSync(process.env.MLSTACK_METRICS_PATH,JSON.stringify({schema_version:1,metrics:[{name:'accuracy',value:0.8,step:0}]}));console.log('original log')`), artifacts: ['predictions.csv'] });
     approve(f.store, run.id); launch(f.store, run.id);
-    const done = await settled(f.store, run.id, 60000); assert.equal(done.mlflow_error, null, done.mlflow_error ?? ''); assert.ok(done.mlflow);
+    const done = await settledWithAsyncSink(f.store, run.id, 60000); assert.equal(done.mlflow_error, null, done.mlflow_error ?? ''); assert.ok(done.mlflow);
     const manifest = verifyCapture(f.store, done); const output = manifest.files.find(file => file.role === 'output')!;
     const download = `import sys,json,tempfile,hashlib;from pathlib import Path;from mlflow.tracking import MlflowClient;c=MlflowClient(tracking_uri=sys.argv[1]);r=c.get_run(sys.argv[2]);d=tempfile.mkdtemp();p=Path(c.download_artifacts(sys.argv[2],'outputs/predictions.csv',d));print(json.dumps({'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'status':r.info.status,'publication':r.data.tags.get('mlstack.publication_status')}))`;
     const original = external(download, done.mlflow.uri, done.mlflow.run_id);

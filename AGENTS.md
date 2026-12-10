@@ -38,8 +38,8 @@ npm run demo           # Synthetic CPU PyTorch demo (output in work/demos/)
 | `src/provenance.ts`, `src/evidence.ts`, `src/artifacts.ts` | Source digests, immutable evidence artifacts, capture manifests, GPU/lockfile env probing |
 | `src/inspection.ts` | Bounded run inspection, log tails, compatibility facts, read-only queries |
 | `src/memory.ts`, `src/research.ts` | Scoped local SQLite context memory (`user`/`project`) and freeform `research/**/*.md` discovery |
-| `src/supervisor.ts`, `src/worker.ts`, `src/process.ts` | Detached per-job supervisor, two-phase `train → eval`, `/proc` PID-reuse-safe process identity and orphan stopping |
-| `src/mlflow.ts`, `python/` | Isolated MLflow sync/import adapter, `mlstack_log.py` helper, and pinned Python requirements |
+| `src/supervisor.ts`, `src/worker.ts`, `src/process.ts`, `src/watchdogs.ts` | Detached per-job supervisor, 2–5s heartbeats, NVML GPU telemetry, Tier 1/2 watchdogs, two-phase `train → eval`, `/proc` PID-reuse-safe cleanup |
+| `src/diagnostics.ts`, `src/retention.ts`, `src/telemetry-sink.ts`, `src/mlflow.ts`, `python/` | Post-run `diagnostics.json`, worktree/checkpoint retention, pluggable async telemetry sink (MLflow), `mlstack_log.py`, pinned Python requirements |
 | `skills/ml-research/` | Bundled `SKILL.md` + 6 references (`define`, `onboard`, `experiment`, `review`, `resume`, `debugging`) |
 | `test/` | `node:test` unit, regression, and integration tests |
 | `docs/` | Detailed contracts (`metrics.md`, `workflows.md`, `artifacts.md`, `memory.md`, `validation.md`) |

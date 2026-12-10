@@ -11,7 +11,7 @@ export function fixture() {
   writeFileSync(join(root, 'model.py'), '# original source\n');
   const store = new Store(root);
   const study = createStudy(store, 'Learning rate', 'A controlled change improves validation accuracy');
-  return { root, store, study, cleanup: () => { store.close(); rmSync(root, { recursive: true, force: true }); } };
+  return { root, store, study, cleanup: () => { store.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } };
 }
 export function spec(code?: string): RunSpec {
   return { name: 'Test', command: [process.execPath, '-e', code ?? `require('node:fs').writeFileSync(process.env.MLSTACK_METRICS_PATH, JSON.stringify({schema_version:1,metrics:[{name:'accuracy',value:0.8,step:0}]}));console.log('training complete')`],

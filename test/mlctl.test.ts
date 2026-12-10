@@ -82,7 +82,13 @@ test('mlctl --json runs all core commands with daemon-independent WAL reads and 
       writeFileSync(join(wt2, 'train.mjs'), readFileSync(join(wt2, 'train.mjs'), 'utf8').replace('const lr = 0.01;', 'const lr = 0.05;'));
       mlctlCli(['run', 'launch', p2.run.id, '--project', root]);
       const store2 = new Store(root, { readOnly: true });
-      try { await settled(store2, p2.run.id); } finally { store2.close(); }
+      try {
+        await settled(store2, p2.run.id);
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && store2.run(p2.run.id).sink_status?.mlflow?.status === 'pending') {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      } finally { store2.close(); }
 
       // Check read-only WAL commands do not mutate ledger.db mtime.
       const beforeMtime = statSync(join(root, '.mlstack', 'ledger.db')).mtimeMs;

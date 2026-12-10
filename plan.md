@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **v0.6 — Execution Control Plane, `mlctl --json` & Real-Repo Testbed complete** (91/91 passing tests, 0 skipped; validated on real RTX 5060 GPU PyTorch nanoGPT benchmark); ready for `v0.7`. Last updated: 10 December 2026.
+Status: **v0.7 — Zero-Token Watchdogs, Diagnostics & Async MLflow complete** (95/95 passing tests, 0 skipped, including real async MLflow); ready for `v0.8`. Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
@@ -296,12 +296,16 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 
 ### v0.7 — Zero-Token Watchdogs, Diagnostics & Async MLflow
 
-- [ ] Upgrade detached supervisor (`worker.ts`) to 2–5s heartbeats + embedded NVML GPU utilization, peak VRAM, and step/sec telemetry capture.
-- [ ] Implement Tier 1 process-local watchdogs (NaN/Inf loss, CUDA OOM, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time) and Tier 2 study watchdogs (clear divergence/flatlining, study `max_runs` / `max_total_wall_time_sec` caps, opt-in 25% baseline pruning).
-- [ ] Implement automatic post-run `diagnostics_json` (loss slopes, train/val gap, step throughput, peak VRAM) and compact `mlctl runs tree --json`.
-- [ ] Add optional multi-seed confirmation gate (`promote_after_seeds`) before promoting a candidate to the new parent baseline.
-- [ ] Add worktree & checkpoint disk retention policy (keep checkpoints for `baseline + top-K + latest`; prune losing worktrees after archiving diff, metrics, and diagnostics).
-- [ ] Refactor MLflow into a pluggable non-blocking async telemetry sink interface (shipping async MLflow in v1.0).
+- [x] Upgrade detached supervisor (`worker.ts`) to 2–5s heartbeats + embedded NVML GPU utilization, peak VRAM, and step/sec telemetry capture.
+- [x] Implement Tier 1 process-local watchdogs (NaN/Inf loss, CUDA OOM, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time) and Tier 2 study watchdogs (clear divergence/flatlining, study `max_runs` / `max_total_wall_time_sec` caps, opt-in 25% baseline pruning).
+- [x] Implement automatic post-run `diagnostics_json` (loss slopes, train/val gap, step throughput, peak VRAM) and compact `mlctl runs tree --json`.
+- [x] Add optional multi-seed confirmation gate (`promote_after_seeds`) before promoting a candidate to the new parent baseline.
+- [x] Add worktree & checkpoint disk retention policy (keep checkpoints for `baseline + top-K + latest`; prune losing worktrees after archiving diff, metrics, and diagnostics).
+- [x] Refactor MLflow into a pluggable non-blocking async telemetry sink interface (shipping async MLflow in v1.0).
+
+#### v0.7 Verification Notes (10 December 2026)
+
+- `npm run check` and `npm test` pass **95/95** tests (0 failed, 0 skipped, including real detached async MLflow publication via `TelemetrySink` / `MlflowTelemetrySink`, Tier 1 NaN/OOM/idle+grace and Tier 2 divergence/flatline/wall-time/opt-in 25% pruning watchdogs, live supervisor NaN termination with `diagnostics.json` + `.mlstack/wakeups.jsonl`, `mlctl runs tree --json`, `promote_after_seeds` multi-seed gate, and `mlctl study prune` retention policy).
 
 ### v0.8 — Autonomous Study Driver & Core Agent Upgrade
 
