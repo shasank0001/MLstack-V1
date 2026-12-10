@@ -15,7 +15,7 @@ test('workflow routes select predictable defaults and explicit host modes while 
   const selected = parseWorkflow('/ml --act experiment run train.py --lr "0.1"');
   assert.equal(selected.route, 'experiment'); assert.equal(selected.mode, 'act');
   assert.equal(selected.request, 'run train.py --lr "0.1"');
-  assert.equal(parseWorkflow('/ml debug --plan run-123').mode, 'plan');
+  assert.equal(parseWorkflow('/ml review --plan run-123').mode, 'plan');
   assert.equal(parseWorkflow('/ml What should we try next?', 'act').mode, 'act');
   assert.equal(parseWorkflow('/ml --discuss').modeOnly, true);
   assert.equal(parseWorkflow('/ml').help, true);
@@ -39,7 +39,7 @@ test('request text cannot covertly become mode switches and conflicting controls
 });
 
 test('all advertised workflow references exist within their declared reviewed skills', () => {
-  assert.equal(workflowRoutes.length, 11);
+  assert.equal(workflowRoutes.length, 5);
   for (const skill of bundledSkills) {
     const entry = readFileSync(skill.path, 'utf8'); assert.ok(entry.startsWith('---\n'));
     for (const reference of skill.references) assert.ok(existsSync(join(dirname(skill.path), 'references', reference)), `${skill.name}/${reference}`);

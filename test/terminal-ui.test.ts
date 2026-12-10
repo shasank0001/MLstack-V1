@@ -70,7 +70,7 @@ test('/ml help and mode changes make no provider request; route defaults and lit
   assert.equal(ui.access.mode, 'discuss');
   assert.equal(ui.userMessages.length, 1);
   assert.match(ui.userMessages[0][0], /What's the candidate's goal/);
-  assert.match(ui.userMessages[0][0], /definition\.md/);
+  assert.match(ui.userMessages[0][0], /define\.md/);
   await command.handler('--act --discuss do work', ui.ctx);
   assert.equal(ui.access.mode, 'discuss');
   assert.equal(ui.userMessages.length, 1);
@@ -78,18 +78,19 @@ test('/ml help and mode changes make no provider request; route defaults and lit
   assert(command.getArgumentCompletions('exp').some((item: { value: string }) => item.value === 'experiment'));
 });
 
-test('ordinary input wraps once, preserves images and cannot change host mode', async () => {
+test('ordinary input passes through cleanly without changing host mode; explicit /skill routes stay allowlisted', async () => {
   const ui = await setup();
   const images = [{ type: 'image', data: 'fixture', mimeType: 'image/png' }];
   const input = await ui.emit('input', { text: 'Explain --act without changing files', source: 'interactive', images });
-  assert.equal(input.action, 'transform');
-  assert.match(input.text, /Explain --act without changing files/);
+  assert.deepEqual(input, { action: 'continue' });
   assert.equal(ui.access.mode, 'discuss');
-  assert.deepEqual(input.images, images);
-  const trusted = await ui.emit('input', { text: input.text, source: 'extension' });
+  const trusted = await ui.emit('input', { text: 'wrapped', source: 'extension' });
   assert.deepEqual(trusted, { action: 'continue' });
-  const skill = await ui.emit('input', { text: '/skill:ml-project define this', source: 'interactive' });
-  assert.equal(skill.action, 'transform'); assert.match(skill.text, /definition\.md/);
+  const skill = await ui.emit('input', { text: '/skill:ml-research define this', source: 'interactive', images });
+  assert.equal(skill.action, 'transform'); assert.match(skill.text, /define this/);
+  assert.deepEqual(skill.images, images);
+  const removed = await ui.emit('input', { text: '/skill:ml-project define this', source: 'interactive' });
+  assert.equal(removed.action, 'handled');
   const external = await ui.emit('input', { text: '/skill:unreviewed execute', source: 'interactive' });
   assert.equal(external.action, 'handled');
   const unknown = await ui.emit('input', { text: '/unknown', source: 'interactive' });

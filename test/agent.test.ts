@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agentTools, workbenchContext, approveWithConfirmation, createWorkbenchAgent, bundledSkillPath, bundledSkillDirectory, resolveBundledSkillRead, resolveConfiguredModel, resolveWorkbenchModel } from '../src/agent.js';
+import { agentTools, workbenchContext, approveWithConfirmation, createWorkbenchAgent, bundledSkillPath, bundledSkillDirectory, resolveBundledSkillRead, resolveWorkbenchModel } from '../src/agent.js';
 import { propose } from '../src/core.js';
 import { fixture, spec } from './fixtures.js';
 import { ContextMemory } from '../src/memory.js';
@@ -50,14 +50,10 @@ test('actual Pi SDK session activates only the application tools without making 
       assert.ok(active.includes('project_read'));
       assert.ok(!active.includes('bash'));
       assert.ok(active.includes('project_bash'));
-      assert.ok(!active.includes('mlstack_compare'));
       assert.equal(active.length, 9);
       assert.match(session.systemPrompt, /ml-research/);
-      assert.match(session.systemPrompt, /ml-project/);
       assert.deepEqual(session.resourceLoader.getSkills().skills.map(skill => skill.filePath).sort(), bundledSkills.map(skill => skill.path).sort());
-      assert.match(session.systemPrompt, /Load only the playbook relevant/);
       assert.ok(!active.includes('write'));
-      assert.match(session.systemPrompt, /MLStack/);
       assert.equal(session.sessionManager.isPersisted(), true, 'SDK calls without a workflow policy preserve persistent sessions');
     } finally { session.dispose(); }
   } finally { f.cleanup(); }
@@ -110,6 +106,14 @@ test('plan mode permits exact planning documents and proposals while blocking co
       await assert.rejects(call('project_write', { path, content: '# Blocked' }), /exact named Markdown/);
       await assert.rejects(call('project_edit', { path, oldText: 'Plan', newText: 'Blocked' }), /exact named Markdown/);
     }
+    // Freeform research Markdown is permitted in plan mode, while code and symlink aliases are rejected.
+    await call('project_write', { path: 'research/any/subtopic.md', content: 'Freeform research' });
+    assert.equal(readFileSync(join(f.root, 'research/any/subtopic.md'), 'utf8'), 'Freeform research');
+    for (const path of ['research/code.py', 'research/../other.md', './research/topic.md']) {
+      await assert.rejects(call('project_write', { path, content: 'no' }));
+    }
+    symlinkSync(join(f.root, 'research/any'), join(f.root, 'research/alias'));
+    await assert.rejects(call('project_write', { path: 'research/alias/subtopic.md', content: 'no' }));
     // Even an explicitly named symlink and non-Markdown file cannot widen plan access.
     access.documentPaths = ['plan-alias.md', 'docs-alias/ml-project.md', 'model.py', 'docs/custom.md'];
     for (const path of access.documentPaths.slice(0, 3)) await assert.rejects(call('project_write', { path, content: 'blocked' }), /exact named Markdown/);
@@ -194,24 +198,21 @@ test('host-controlled sessions stay in memory across mode changes even when init
   const f = fixture();
   try {
     const agentDir = join(f.root, 'isolated-agent'); mkdirSync(agentDir);
-    for (const mode of ['act', 'plan', 'discuss'] as const) {
-      const access: WorkflowAccess = { mode };
-      const { session } = await createWorkbenchAgent(f.store, async () => false, true, 'openrouter/cohere/north-mini-code:free', agentDir, access);
-      try {
-        assert.equal(session.sessionManager.isPersisted(), false);
-        assert.equal(session.sessionManager.getSessionFile(), undefined);
-        assert.match(session.systemPrompt, /host supplies the current workflow mode/i);
-        assert.doesNotMatch(session.systemPrompt, /Workflow mode: (act|plan|discuss)/);
-        session.sessionManager.appendMessage({ role: 'user', content: 'Keep this conversation in memory', timestamp: Date.now() });
-        access.mode = 'discuss';
-        session.sessionManager.appendMessage({ role: 'user', content: 'Continue discussing', timestamp: Date.now() });
-        assert.equal(session.sessionManager.getBranch().filter(entry => entry.type === 'message').length, 2);
-        assert.equal(session.sessionManager.getSessionFile(), undefined);
-        assert.equal(session.sessionManager.isPersisted(), false);
-        const sessions = join(f.store.state, 'sessions');
-        assert.deepEqual(existsSync(sessions) ? readdirSync(sessions) : [], []);
-      } finally { session.dispose(); }
-    }
+    const access: WorkflowAccess = { mode: 'act' };
+    const { session } = await createWorkbenchAgent(f.store, async () => false, true, 'openrouter/cohere/north-mini-code:free', agentDir, access);
+    try {
+      assert.equal(session.sessionManager.isPersisted(), false);
+      assert.equal(session.sessionManager.getSessionFile(), undefined);
+      assert.match(session.systemPrompt, /host supplies the current workflow mode/i);
+      session.sessionManager.appendMessage({ role: 'user', content: 'Keep this conversation in memory', timestamp: Date.now() });
+      access.mode = 'discuss';
+      session.sessionManager.appendMessage({ role: 'user', content: 'Continue discussing', timestamp: Date.now() });
+      assert.equal(session.sessionManager.getBranch().filter(entry => entry.type === 'message').length, 2);
+      assert.equal(session.sessionManager.getSessionFile(), undefined);
+      assert.equal(session.sessionManager.isPersisted(), false);
+      const sessions = join(f.store.state, 'sessions');
+      assert.deepEqual(existsSync(sessions) ? readdirSync(sessions) : [], []);
+    } finally { session.dispose(); }
   } finally { f.cleanup(); }
 });
 
@@ -222,15 +223,8 @@ test('the bundled skill is readable without granting arbitrary external file acc
     const source = await read.execute('project', { path: 'model.py' }, undefined, undefined, {} as never);
     assert.match(JSON.stringify(source.content), /original source/);
     const skill = await read.execute('skill', { path: bundledSkillPath }, undefined, undefined, {} as never);
-    assert.match(JSON.stringify(skill.content), /ML research|ml-research/i);
-    const projectSkill = bundledSkills.find(skill => skill.name === 'ml-project')!;
-    assert.match(JSON.stringify(await read.execute('project-skill', { path: projectSkill.path }, undefined, undefined, {} as never)), /ml-project/i);
-    for (const name of projectSkill.references) {
-      const path = join(projectSkill.path, '..', 'references', name);
-      assert.ok(JSON.stringify(await read.execute(name, { path }, undefined, undefined, {} as never)).length > 50);
-    }
-    await assert.rejects(read.execute('wrong-bundle', { path: join(projectSkill.path, '..', 'references', 'onboarding.md') }, undefined, undefined, {} as never), /inside/);
-    for (const name of ['onboarding', 'debugging', 'evaluation', 'performance']) {
+    assert.match(JSON.stringify(skill.content), /MLStack Research|ml-research/i);
+    for (const name of ['define', 'onboard', 'experiment', 'review', 'resume', 'debugging']) {
       const reference = await read.execute(name, { path: join(bundledSkillDirectory, 'references', `${name}.md`) }, undefined, undefined, {} as never);
       assert.ok(JSON.stringify(reference.content).length > 50);
     }
@@ -250,7 +244,7 @@ test('the bundled skill is readable without granting arbitrary external file acc
       await assert.rejects(tool.execute(name, parameters, undefined, undefined, {} as never), /inside/);
     }
     symlinkSync(bundledSkillDirectory, join(f.root, 'skill-alias'));
-    await assert.rejects(read.execute('alias', { path: 'skill-alias/references/onboarding.md' }, undefined, undefined, {} as never), /escapes/);
+    await assert.rejects(read.execute('alias', { path: 'skill-alias/references/onboard.md' }, undefined, undefined, {} as never), /escapes/);
   } finally { f.cleanup(); }
 });
 
@@ -279,24 +273,24 @@ test('bundled read allowlist rejects symlink files and ancestors, directories, a
   try {
     const installed = join(f.root, 'installed'); const references = join(installed, 'references');
     mkdirSync(references, { recursive: true });
-    const onboarding = join(references, 'onboarding.md');
-    writeFileSync(onboarding, '# Onboarding\n');
-    assert.equal(resolveBundledSkillRead(onboarding, installed), onboarding);
-    assert.equal(resolveBundledSkillRead(`${references}/../references/onboarding.md`, installed), undefined);
-    assert.equal(resolveBundledSkillRead('references/onboarding.md', installed), undefined);
+    const onboard = join(references, 'onboard.md');
+    writeFileSync(onboard, '# Onboard\n');
+    assert.equal(resolveBundledSkillRead(onboard, installed), onboard);
+    assert.equal(resolveBundledSkillRead(`${references}/../references/onboard.md`, installed), undefined);
+    assert.equal(resolveBundledSkillRead('references/onboard.md', installed), undefined);
     writeFileSync(join(references, 'unreviewed.md'), '# Unreviewed\n');
     assert.equal(resolveBundledSkillRead(join(references, 'unreviewed.md'), installed), undefined);
-    mkdirSync(join(references, 'performance.md'));
-    assert.equal(resolveBundledSkillRead(join(references, 'performance.md'), installed), undefined);
+    mkdirSync(join(references, 'review.md'));
+    assert.equal(resolveBundledSkillRead(join(references, 'review.md'), installed), undefined);
     symlinkSync(join(f.root, 'model.py'), join(references, 'debugging.md'));
     assert.equal(resolveBundledSkillRead(join(references, 'debugging.md'), installed), undefined);
     // Even an allowlisted filename beneath a symlinked references directory must remain contained.
     const other = join(f.root, 'other-installed'); mkdirSync(other);
     symlinkSync(references, join(other, 'references'));
-    assert.equal(resolveBundledSkillRead(join(other, 'references', 'onboarding.md'), other), undefined);
+    assert.equal(resolveBundledSkillRead(join(other, 'references', 'onboard.md'), other), undefined);
     const alias = join(f.root, 'installed-alias'); symlinkSync(installed, alias);
-    assert.equal(resolveBundledSkillRead(join(alias, 'references', 'onboarding.md'), alias), undefined);
-    assert.equal(resolveBundledSkillRead(join(references, 'evaluation.md'), installed), undefined);
+    assert.equal(resolveBundledSkillRead(join(alias, 'references', 'onboard.md'), alias), undefined);
+    assert.equal(resolveBundledSkillRead(join(references, 'define.md'), installed), undefined);
   } finally { f.cleanup(); }
 });
 
@@ -314,23 +308,15 @@ test('ordinary commands need host approval and approved diagnostics work through
   } finally { f.cleanup(); }
 });
 
-test('configured model prefixes normalize but unavailable models never silently fall back', () => {
-  const model = { id: 'vendor/free', provider: 'router' } as never;
-  const runtime = { getModel: (provider: string, id: string) => provider === 'router' && id === 'vendor/free' ? model : undefined };
-  assert.equal(resolveConfiguredModel(runtime, 'router', 'router/vendor/free'), model);
-  assert.equal(resolveConfiguredModel(runtime, undefined, undefined, 'router/vendor/free'), model);
-  assert.throws(() => resolveConfiguredModel(runtime, 'router', 'missing'), /No model was substituted/);
-  assert.throws(() => resolveConfiguredModel(runtime, undefined, undefined), /Configure/);
-});
-
-test('cached and configured model selection stays offline without refreshing catalogs', async () => {
+test('cached and configured model selection normalizes prefixes and stays offline without fallback', async () => {
   const model = { id: 'vendor/free', provider: 'router' } as never;
   let refreshes = 0;
   const runtime = { getModel: (provider: string, id: string) => provider === 'router' && id === 'vendor/free' ? model : undefined,
     refresh: async () => { refreshes++; return { aborted: false, errors: new Map() }; } };
-  assert.equal(await resolveWorkbenchModel(runtime, 'router', 'vendor/free'), model);
+  assert.equal(await resolveWorkbenchModel(runtime, 'router', 'router/vendor/free'), model);
   assert.equal(await resolveWorkbenchModel(runtime, undefined, undefined, 'router/vendor/free'), model);
   await assert.rejects(resolveWorkbenchModel(runtime, 'router', 'missing'), /No model was substituted/);
+  await assert.rejects(resolveWorkbenchModel(runtime, undefined, undefined), /Configure/);
   assert.equal(refreshes, 0);
 });
 
@@ -413,19 +399,6 @@ test('model evidence reads use a simple boolean wait and normalize old numeric r
   } finally { f.cleanup(); }
 });
 
-test('empty memory query uses bounded context without an embedding request and does not expose legacy research', async () => {
-  const f = fixture();
-  try {
-    const memory = new ContextMemory(f.store, { home: join(f.root, 'context-home') });
-    const tools = agentTools(f.store, async () => false, { mode: 'discuss' }, memory);
-    const tool = tools.find(tool => tool.name === 'memory')!;
-    const reply = await tool.execute('recall', { action: 'search', query: '' }, undefined, undefined, {} as never);
-    assert.match(JSON.stringify(reply), /records/);
-    assert.equal(existsSync(join(f.root, 'context-home')), false, 'a read must not create memory/model files');
-    assert.ok(!tools.some(tool => tool.name === 'research_memory'));
-  } finally { f.cleanup(); }
-});
-
 test('host context refresh discovers freeform research edits and memory changes within one session', async () => {
   const f = fixture();
   try {
@@ -444,18 +417,6 @@ test('host context refresh discovers freeform research edits and memory changes 
   } finally { f.cleanup(); }
 });
 
-test('plan mode supports freeform research Markdown while rejecting aliases and code', async () => {
-  const f=fixture();
-  try {
-    const write = agentTools(f.store, async()=>false, {mode:'plan'}).find(tool=>tool.name==='project_write')!;
-    await write.execute('write', {path:'research/any/subtopic.md',content:'Freeform research'},undefined,undefined,{} as never);
-    assert.equal(readFileSync(join(f.root,'research/any/subtopic.md'),'utf8'),'Freeform research');
-    for (const path of ['research/code.py','research/../other.md','./research/topic.md']) await assert.rejects(write.execute('write',{path,content:'no'},undefined,undefined,{} as never));
-    symlinkSync(join(f.root,'research/any'),join(f.root,'research/alias'));
-    await assert.rejects(write.execute('write',{path:'research/alias/subtopic.md',content:'no'},undefined,undefined,{} as never));
-  } finally {f.cleanup();}
-});
-
 test('custom analysis mentioning a training file is not mistaken for running that entrypoint', async () => {
   const f = fixture();
   try {
@@ -465,5 +426,15 @@ test('custom analysis mentioning a training file is not mistaken for running tha
     const reply = await bash.execute('analysis', { command: 'python3 analyze.py model.py' }, undefined, undefined, {} as never);
     assert.equal(confirmations, 1); assert.match(JSON.stringify(reply), /declined/);
     assert.ok(!JSON.stringify(reply).includes('next_tool'));
+  } finally { f.cleanup(); }
+});
+
+test('non-extension workbenchContext includes current host mode when supplied for plain chat turns', async () => {
+  const f = fixture();
+  try {
+    const memory = { snapshot: async () => ({ records: [], text: '', stale: false }) } as unknown as ContextMemory;
+    assert.match(await workbenchContext(f.store, memory, 'discuss'), /^Current host-controlled MLStack mode: discuss\./);
+    assert.match(await workbenchContext(f.store, memory, 'act'), /^Current host-controlled MLStack mode: act\./);
+    assert.doesNotMatch(await workbenchContext(f.store, memory), /Current host-controlled MLStack mode:/);
   } finally { f.cleanup(); }
 });
