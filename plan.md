@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **v0.8 — Autonomous Study Driver, Core Agent Upgrade & Review Hardening complete** (Opus + Neon review fixes applied; ready for `v0.9 → v1.0`). Last updated: 10 December 2026.
+Status: **v0.8 — Autonomous Study Driver, Core Agent Upgrade & Review Hardening complete** (106/106 passing tests, 0 skipped; Opus + Neon review fixes applied; ready for `v0.9 → v1.0`). Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
