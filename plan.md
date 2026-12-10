@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **v0.8 — Autonomous Study Driver & Core Agent Upgrade complete** (101/101 passing tests, 0 skipped; Neon-reviewed v0.6–v0.7 hardened); ready for `v0.9 → v1.0`. Last updated: 10 December 2026.
+Status: **v0.8 — Autonomous Study Driver, Core Agent Upgrade & Review Hardening complete** (Opus + Neon review fixes applied; ready for `v0.9 → v1.0`). Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
@@ -14,7 +14,7 @@ Evolve MLStack from a Pi-only interactive prototype into an **agent-agnostic sin
 
 - **`Pre-v0.6` — v0.5 Audit & Polish:** Audit all existing `v0.5` skills (2 entry skills + 15 reference playbooks), 11 workflow routes, Pi UI/mode friction, 9 agent tools, and legacy CLI/memory commands (`remember`/`recall`/`supersede`) to produce an explicit keep / condense / cut list before building `v0.6`.
 - **`v0.6` — Execution Control Plane, `mlctl --json` & Real-Repo Testbed:** `ledger.db` (parent-child run DAG, `protocol_epoch`, drop legacy `memories`), Interactive vs. Autonomous Study Mode, local git worktrees + symlinked read-only caches + parent `git diff`, `immutable_paths` (CLI escape hatch + epoch bump) & `mutable_paths`, two-phase `train → eval`, live `metrics.jsonl` streaming + tiny Python logger helper, real GPU/CUDA/lockfile fingerprinting, core `mlctl --json` CLI, and validation on a real 1–3 min GPU PyTorch benchmark.
-- **`v0.7` — Zero-Token Watchdogs, Diagnostics & Async MLflow:** Upgraded detached supervisor (2–5s heartbeats, NVML GPU util/VRAM + NaN/Inf/OOM/idle/divergence + opt-in 25% pruning), automatic `diagnostics_json`, `mlctl runs tree --json`, multi-seed promotion gate, checkpoint/worktree retention policy, and pluggable async telemetry sink (shipping async MLflow first).
+- **`v0.7` — Zero-Token Watchdogs, Diagnostics & Async MLflow:** Upgraded detached supervisor (2–5s heartbeats, `nvidia-smi` GPU util/VRAM + NaN/Inf/OOM/idle/divergence + opt-in 25% pruning), automatic `diagnostics_json`, `mlctl runs tree --json`, multi-seed promotion gate, checkpoint/worktree retention policy, and pluggable async telemetry sink (shipping async MLflow first).
 - **`v0.8` — Autonomous Study Driver & Core Agent Upgrade:** Context-resetting outer study loop (fresh turn per iteration with bounded state packet), consolidated 5 core workflows (`define`, `onboard`, `experiment`, `review`, `resume`), 1 rock-solid declarative `Researcher` profile backed by quantitative signals, and Pi UI wakeups via `.mlstack/wakeups.jsonl` / `events`.
 - **`v0.9 → v1.0` — `mlctl inspect`, Hardening & Final-Year Demo:** Fast-cached `mlctl inspect` (head 64 KB + tail 64 KB hash cache, <300 tokens), optional `Perf Optimizer` / `Data Curator` profiles if time permits, full real-repo autonomous study demo, and pre-recorded offline-replayable study evidence.
 
@@ -296,7 +296,7 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 
 ### v0.7 — Zero-Token Watchdogs, Diagnostics & Async MLflow
 
-- [x] Upgrade detached supervisor (`worker.ts`) to 2–5s heartbeats + embedded NVML GPU utilization, peak VRAM, and step/sec telemetry capture.
+- [x] Upgrade detached supervisor (`worker.ts`) to 2–5s heartbeats + `nvidia-smi` GPU utilization, peak VRAM, and step/sec telemetry capture.
 - [x] Implement Tier 1 process-local watchdogs (NaN/Inf loss, CUDA OOM, sustained GPU+CPU/stdout idle with startup grace, per-run wall-time) and Tier 2 study watchdogs (clear divergence/flatlining, study `max_runs` / `max_total_wall_time_sec` caps, opt-in 25% baseline pruning).
 - [x] Implement automatic post-run `diagnostics_json` (loss slopes, train/val gap, step throughput, peak VRAM) and compact `mlctl runs tree --json`.
 - [x] Add optional multi-seed confirmation gate (`promote_after_seeds`) before promoting a candidate to the new parent baseline.
@@ -309,13 +309,19 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
 
 ### v0.8 — Autonomous Study Driver & Core Agent Upgrade
 
-- [x] Build the context-resetting outer autonomous study loop (`mlctl study step` / Pi autonomous runner) with a compact per-iteration state packet usable by Pi, Claude Code, and Codex.
-- [x] Replace static prose playbooks with a tight, progressive declarative `Researcher` profile (`profile.yaml` + `SKILL.md` + `AGENTS.md` shim) driven by `runs tree`, `git diff`, and `diagnostics_json` (building on the 5 core workflows consolidated in Pre-v0.6).
-- [x] Wire compact watchdog & run-completion wakeups into Pi Terminal UI via `.mlstack/wakeups.jsonl` / `events`.
+- [x] Build the context-resetting outer autonomous study loop (`mlctl study step`, `runAutonomousStudyLoop`, Pi `/study-step` + `runPiAutonomousStudy`) with a compact per-iteration state packet usable by Pi, Claude Code, and Codex.
+- [x] Replace static prose playbooks with a tight, progressive declarative `Researcher` profile (`profile.yaml` + `SKILL.md` + `AGENTS.md` shim) driven by `runs tree`, `git diff`, and `diagnostics_json`, wired into both `mlctl profile show` and Pi's bundled skills (building on the 5 core workflows consolidated in Pre-v0.6).
+- [x] Wire compact watchdog & run-completion wakeups into Pi Terminal UI via `.mlstack/wakeups.jsonl` / `events`, plus native Pi `/study-approve` and `/study-unlock` confirmation modals.
 
-#### v0.8 Verification Notes (10 December 2026)
+#### v0.8 Verification & Hardening Notes (10 December 2026)
 
-- `npm run check` and `npm test` pass **101/101** tests (0 failed, 0 skipped): covers `mlctl study step --json/--prompt` bounded state packets (`needs_approval`, `ready_for_iteration`, `paused_awaiting_unlock`, `budget_exhausted`), bundled `profiles/researcher/` (`profile.yaml`, `SKILL.md`, `AGENTS.md` shim) via `mlctl profile show`, and `.mlstack/wakeups.jsonl` tailing + deduplicated Pi Terminal UI notifications.
+- Initial v0.8 pass: **101/101** tests passed (0 failed, 0 skipped).
+- Post-v0.8 Opus + Neon full-codebase audit hardening:
+  - Enforced human TTY confirmation boundary on `mlctl study approve`, `mlctl study approve-unlock`, and `mlctl run approve` (failing closed for non-TTY agents unless explicit host callback or `MLSTACK_ALLOW_NON_INTERACTIVE_APPROVAL=1` + `--yes`).
+  - Passed `MLSTACK_SEED` to child processes so multi-seed autonomous confirmation (`promote_after_seeds > 1`) works with locked `command_template` and identical `source_digest`.
+  - Isolated two-phase `train → eval` metrics paths (preventing mutable `train` from forging primary eval metrics), terminated lingering `train` process-group descendants before `eval`, and re-checked `assertAutonomousStudyReady` between phases.
+  - Hardened `verifyWorktreeLocks` against `.gitignore`d files (`__pycache__/*.pyc`, `.env`), validated `approveStudyUnlock` staged diffs strictly against `immutable_paths` regular files, pinned optional `metric`/`direction`/`protocol` + restricted `metrics_file` on autonomous studies, fixed dangling-symlink checks and stale `.ledger-migrate.lock` recovery, shortened `launch()` SQLite `BEGIN IMMEDIATE` hold time, deduplicated JSONL/dual-file ingestion, fixed CPU-tick idle watchdog when DataLoader workers exit, protected `unknown` runs in `applyRetentionPolicy`, fixed custom async `TelemetrySink` dispatch, wired `experiment_run` for autonomous studies, and implemented Pi `/study-step --run`, `/study-approve`, `/study-unlock` modals, and `runPiAutonomousStudy`.
+  - Noted environment boundaries honestly: GPU telemetry uses `nvidia-smi` polling (not embedded NVML C bindings), and `symlink_caches` rely on host directory permissions / OS mounts rather than kernel read-only bind mounts.
 
 ### v0.9 → v1.0 — `mlctl inspect`, Hardening & Final-Year Demo
 

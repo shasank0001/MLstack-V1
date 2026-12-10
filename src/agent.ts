@@ -10,6 +10,7 @@ import {
 import { Type, type TSchema } from 'typebox';
 import { Store } from './store.js';
 import { createStudy, propose, approve } from './core.js';
+import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, prepareAutonomousRun } from './study.js';
 import { inspectRuns } from './inspection.js';
 import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
 import { launch, stopManagedRun } from './supervisor.js';
@@ -26,11 +27,15 @@ export const bundledSkillPath = join(bundledSkillDirectory, 'SKILL.md');
 export function resolveBundledSkillRead(file: string, directory?: string): string | undefined {
   if (!isAbsolute(file) || file.split(/[\\/]/).includes('..')) return undefined;
   const path = resolve(file);
-  const sources = directory ? [{ directory, references: bundledSkills.find(skill => skill.name === basename(resolve(directory)))?.references ?? bundledSkills[0].references }]
-    : bundledSkills.map(skill => ({ directory: dirname(skill.path), references: skill.references }));
+  const sources = directory ? [{
+    directory,
+    references: bundledSkills.find(skill => skill.name === basename(resolve(directory)))?.references ?? bundledSkills[0].references,
+    extraFiles: bundledSkills.find(skill => skill.name === basename(resolve(directory)))?.extraFiles ?? [],
+  }]
+    : bundledSkills.map(skill => ({ directory: dirname(skill.path), references: skill.references, extraFiles: skill.extraFiles }));
   for (const source of sources) {
     const entry = relative(resolve(source.directory), path);
-    const allowed = new Set<string>(['SKILL.md', ...source.references.map(name => `references/${name}`)]);
+    const allowed = new Set<string>(['SKILL.md', ...source.extraFiles, ...source.references.map(name => `references/${name}`)]);
     if (!allowed.has(entry)) continue;
     try {
       const root = realpathSync(source.directory);
@@ -193,14 +198,42 @@ export function agentTools(store: Store, confirm: Confirm, access: WorkflowAcces
           if (p.action === 'start' && blocked.has(key)) return result(blocked.get(key));
         }
         let run;
-        if (p.run_id) run = store.run(p.run_id);
-        else {
+        if (p.run_id) {
+          run = store.run(p.run_id);
+        } else {
           const studies = store.list<Study>('studies');
           const study = p.study_id ? store.study(p.study_id) : p.study_title ? studies.find(study => study.title === p.study_title) ?? createStudy(store, p.study_title, p.hypothesis || 'Exploratory execution; no hypothesis recorded.') : studies.at(-1) ?? createStudy(store, 'Experiments', p.hypothesis || 'Exploratory execution; no hypothesis recorded.');
+          if (study.mode === 'autonomous') {
+            if (p.action === 'plan') {
+              throw new Error('Autonomous studies create isolated git worktrees on launch; switch to act mode or use `mlctl run propose` / `/study-step` instead of interactive plan proposals.');
+            }
+            assertAutonomousStudyReady(store, study, { checkNewRunCap: true });
+            const canonical = validateSpec(p.spec);
+            const key = runRefusalKey(canonical);
+            if (blocked.has(key)) return result(blocked.get(key));
+            if (!await confirmAct(`Prepare worktree and launch autonomous run "${canonical.name}" in study ${study.id}?\n${JSON.stringify(canonical, null, 2)}`, { kind: 'run', spec: canonical })) {
+              const decline = { status: 'declined', launched: false, reason: 'Human approval was refused. Wait for a new user instruction before requesting it again.' };
+              blocked.set(key, decline); return result(decline);
+            }
+            run = prepareAutonomousRun(store, study.id, canonical);
+            return result({ run_id: run.id, worktree_path: run.worktree_path, job: launch(store, run.id), next: 'Use experiment_read with this run_id and wait=true to collect evidence.' });
+          }
           run = propose(store, study.id, p.spec);
         }
         if (p.action === 'plan') return result({ status: run.status, run });
         const existing = store.jobFor(run.id); if (existing) return result({ run_id: run.id, job: existing });
+        const runStudy = store.study(run.study_id);
+        if (runStudy.mode === 'autonomous') {
+          assertAutonomousStudyReady(store, runStudy);
+          assertAutonomousRunMatchesStudy(runStudy, run);
+          const key = `auto-run:${run.id}`;
+          if (blocked.has(key)) return result(blocked.get(key));
+          if (!await confirmAct(`Launch prepared autonomous run ${run.id} (${run.spec.name}) in worktree ${run.worktree_path}?`, { kind: 'run', run_id: run.id, spec: run.spec })) {
+            const decline = { status: 'declined', launched: false, run_id: run.id, reason: 'Human approval was refused. Wait for a new user instruction before requesting it again.' };
+            blocked.set(key, decline); return result(decline);
+          }
+          return result({ run_id: run.id, worktree_path: run.worktree_path, job: launch(store, run.id), next: 'Use experiment_read with this run_id and wait=true to collect evidence.' });
+        }
         const key = runRefusalKey(run.spec);
         if (blocked.has(key)) return result(blocked.get(key));
         if (!await approveWithConfirmation(store, run.id, confirmAct)) {

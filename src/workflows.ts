@@ -5,9 +5,11 @@ export type WorkflowMode = 'discuss' | 'plan' | 'act';
 /** Mutable host-owned policy; tool calls never choose or widen their own mode. */
 export interface WorkflowAccess { mode: WorkflowMode; documentPaths?: readonly string[]; }
 export const skillsRoot = fileURLToPath(new URL('../../skills/', import.meta.url));
+export const profilesRoot = fileURLToPath(new URL('../../profiles/', import.meta.url));
 export const planningDocuments = ['plan.md', 'docs/ml-project.md', 'docs/ml-report.md', '.mlstack/project.md', '.mlstack/research.md'] as const;
 export const bundledSkills = [
-  { name: 'ml-research', path: join(skillsRoot, 'ml-research', 'SKILL.md'), references: ['define.md', 'onboard.md', 'experiment.md', 'review.md', 'resume.md', 'debugging.md'] },
+  { name: 'ml-research', path: join(skillsRoot, 'ml-research', 'SKILL.md'), references: ['define.md', 'onboard.md', 'experiment.md', 'review.md', 'resume.md', 'debugging.md'], extraFiles: [] as readonly string[] },
+  { name: 'researcher', path: join(profilesRoot, 'researcher', 'SKILL.md'), references: [] as readonly string[], extraFiles: ['profile.yaml', 'AGENTS.md'] as readonly string[] },
 ] as const;
 
 export const workflowRoutes = [

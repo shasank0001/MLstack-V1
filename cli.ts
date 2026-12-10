@@ -9,6 +9,9 @@ import { stdin, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { Store } from './src/store.js';
 import { createStudy, propose, compare, ingest, runDirectory } from './src/core.js';
+import { approveAutonomousStudy, approveStudyUnlock, rejectStudyUnlock } from './src/study.js';
+import { buildStudyStatePacket, formatUnlockReviewPrompt, runAutonomousStudyLoop } from './src/study-driver.js';
+import { buildRunTree } from './src/compare.js';
 import { launch, reconcile, stopManagedRun } from './src/supervisor.js';
 import { inspectRuns } from './src/inspection.js';
 import { importMlflow, syncMlflow } from './src/mlflow.js';
@@ -27,8 +30,9 @@ const options = {
   metric: { type: 'string' }, direction: { type: 'string' }, dataset: { type: 'string' }, split: { type: 'string' }, evaluation: { type: 'string' },
   model: { type: 'string' }, seconds: { type: 'string' }, fresh: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   scope: { type: 'string' }, key: { type: 'string' }, text: { type: 'string' }, query: { type: 'string' }, refresh: { type: 'boolean' }, plain: { type: 'boolean' },
+  reject: { type: 'boolean' }, reason: { type: 'string' },
 } as const;
-const help = `MLStack 0.5 — local ML experiment workbench
+const help = `MLStack 0.8 — local ML experiment workbench
 
 Usage: npm start -- --project /path/to/repository COMMAND [options]
 Without a command, opens the workbench. Commands work without model credentials.
@@ -36,7 +40,10 @@ Without a command, opens the workbench. Commands work without model credentials.
   ml                                        List bundled workflows and mode controls
   init                                      Initialize project state and notes
   study --title TEXT --hypothesis TEXT       Create a study
-  studies | runs | status                    Browse project state
+  studies | runs | runs-tree | status        Browse project state and run lineage tree
+  study-approve STUDY_ID [--yes]             Approve an autonomous study (human confirmation)
+  study-unlock STUDY_ID [--yes|--reject]     Review and approve/reject an immutable_paths unlock patch
+  study-step STUDY_ID                        Build a bounded context-resetting study state packet
   propose --study ID --spec plan.json         Register a run proposal (spec may declare artifacts)
   show RUN_ID                                Inspect run, job, and evidence
   approve RUN_ID [--yes]                      Approve the current source and command
@@ -95,6 +102,28 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
     case 'init': print({ project: store.project, path: store.root, state: store.state, notes: ['.mlstack/project.md', '.mlstack/research.md'] }); return;
     case 'study': print(createStudy(store, required(v.title, '--title'), required(v.hypothesis, '--hypothesis'))); return;
     case 'studies': print(store.list<Study>('studies')); return;
+    case 'study-approve': {
+      const studyId = key();
+      const target = store.study(studyId);
+      const message = `Approve autonomous study ${studyId} (${target.title})?\nCommand: ${JSON.stringify(target.config?.command_template ?? [])}\nImmutable: ${JSON.stringify(target.config?.immutable_paths ?? [])}\nMutable: ${JSON.stringify(target.config?.mutable_paths ?? [])}\nCaps: max_runs=${target.config?.max_runs}, max_wall=${target.config?.max_wall_time_sec}s, max_total=${target.config?.max_total_wall_time_sec}s`;
+      if (await approval(message)) print({ status: 'approved', study: approveAutonomousStudy(store, studyId) });
+      else print({ status: 'declined', study_id: studyId });
+      return;
+    }
+    case 'study-unlock': {
+      const studyId = key();
+      if (v.reject) {
+        print({ status: 'rejected', study: rejectStudyUnlock(store, studyId, v.reason ?? 'Rejected by user') });
+        return;
+      }
+      const target = store.study(studyId);
+      const message = formatUnlockReviewPrompt(store, target);
+      if (await approval(message)) print(approveStudyUnlock(store, studyId));
+      else print({ status: 'declined', study_id: studyId });
+      return;
+    }
+    case 'study-step': print(buildStudyStatePacket(store, key())); return;
+    case 'runs-tree': print({ study_id: v.study ?? null, tree: buildRunTree(store, v.study) }); return;
     case 'runs': {
       reconcile(store);
       const runs = store.list<Run>('runs');
@@ -186,9 +215,9 @@ Use /models for provider choices; /skill:ml-research is bundled.\n\n`);
           if (selected.modeOnly) continue;
           line = workflowPrompt(selected);
         } else if (line.startsWith('/skill:')) {
-          const match = /^\/skill:(ml-research)(?:\s+([\s\S]*))?$/.exec(line);
-          if (!match) throw new Error('Only the bundled ml-research skill is available');
-          line = workflowPrompt({ route: 'auto', mode: access.mode, request: match[2] || 'Use the requested bundled skill for this project context.' });
+          const match = /^\/skill:(ml-research|researcher)(?:\s+([\s\S]*))?$/.exec(line);
+          if (!match) throw new Error('Only the bundled ml-research and researcher skills are available');
+          line = workflowPrompt({ route: 'auto', mode: access.mode, request: match[2] || `Use the requested bundled ${match[1]} skill for this project context.` });
         } else if (line.startsWith('/')) {
           if (line === '/new') { session?.dispose(); session = undefined; fresh = true; stdout.write('The next message will start a fresh Pi session. Research records are retained.\n'); }
           else await execute(store, tokenize(line.slice(1)), confirm);
@@ -234,6 +263,28 @@ export async function createTerminalRuntime(store: Store, modelName?: string) {
   });
   host = new AgentSessionRuntime(created.session, created.services, factory, created.diagnostics, created.modelFallbackMessage);
   return host;
+}
+/**
+ * Context-resetting Pi autonomous study runner: creates a fresh in-memory Pi session per iteration
+ * fed only by `buildStudyStatePacket`, then disposes the session before the next iteration.
+ */
+export async function runPiAutonomousStudy(
+  store: Store,
+  studyId: string,
+  options: { confirm: Confirm; modelName?: string; maxIterations?: number; agentDir?: string },
+) {
+  return runAutonomousStudyLoop(store, studyId, {
+    maxIterations: options.maxIterations,
+    runIteration: async packet => {
+      const access: WorkflowAccess = { mode: 'act' };
+      const { session } = await createWorkbenchAgent(store, options.confirm, true, options.modelName, options.agentDir, access);
+      try {
+        await session.prompt(packet.prompt);
+      } finally {
+        session.dispose();
+      }
+    },
+  });
 }
 async function workbench(store: Store, modelName?: string) {
   if (!stdin.isTTY || !stdout.isTTY) throw new Error('The interactive workbench needs a terminal. Use deterministic commands with --json in scripts.');

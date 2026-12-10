@@ -189,23 +189,29 @@ export function buildStudyStatePacket(
     nextReason = `Study budget exhausted (runs_remaining=${locksAndBudget.runs_remaining}, wall_time_remaining_sec=${locksAndBudget.wall_time_remaining_sec}).`;
   }
 
-  // Find best completed run in current protocol_epoch.
-  const epochCompleted = studyRuns
+  // Find best completed run in current protocol_epoch on a consistent (metric, direction) basis.
+  const epochCompletedAll = studyRuns
     .filter(r => r.status === 'completed' && (r.protocol_epoch ?? 1) === currentEpoch)
     .map(r => ({ run: r, val: finalMetricValue(store, r) }))
     .filter((x): x is { run: Run; val: number } => x.val !== null);
   let bestRun: StudyStatePacket['best_run'] = null;
-  if (epochCompleted.length > 0) {
-    const dir = epochCompleted[0]!.run.spec.direction;
-    epochCompleted.sort((a, b) => (dir === 'maximize' ? b.val - a.val : a.val - b.val));
-    const top = epochCompleted[0]!;
-    bestRun = {
-      id: top.run.id,
-      name: top.run.spec.name,
-      metric: top.run.spec.metric,
-      value: top.val,
-      protocol_epoch: top.run.protocol_epoch ?? 1,
-    };
+  if (epochCompletedAll.length > 0) {
+    const targetMetric = study.config?.metric ?? epochCompletedAll.at(-1)!.run.spec.metric;
+    const targetDir = study.config?.direction ?? epochCompletedAll.at(-1)!.run.spec.direction;
+    const epochCompleted = epochCompletedAll.filter(
+      x => x.run.spec.metric === targetMetric && x.run.spec.direction === targetDir,
+    );
+    if (epochCompleted.length > 0) {
+      epochCompleted.sort((a, b) => (targetDir === 'maximize' ? b.val - a.val : a.val - b.val));
+      const top = epochCompleted[0]!;
+      bestRun = {
+        id: top.run.id,
+        name: top.run.spec.name,
+        metric: top.run.spec.metric,
+        value: top.val,
+        protocol_epoch: top.run.protocol_epoch ?? 1,
+      };
+    }
   }
 
   const latest = studyRuns.at(-1) ?? null;
@@ -247,5 +253,77 @@ export function buildStudyStatePacket(
   return {
     ...basePacket,
     prompt: renderFreshTurnPrompt(basePacket),
+  };
+}
+
+/** Format a human-readable confirmation prompt for reviewing a pending unlock patch (Pi modal / CLI). */
+export function formatUnlockReviewPrompt(store: Store, study: Study, maxPatchBytes = 4000): string {
+  if (study.status !== 'paused_awaiting_approval' || !study.pending_unlock) {
+    throw new Error('Study has no pending unlock proposal to review');
+  }
+  const proposal = study.pending_unlock;
+  const oldEpoch = study.protocol_epoch ?? 1;
+  const patchAbs = resolve(store.root, proposal.patch_path);
+  const preview = existsSync(patchAbs) ? readTail(patchAbs, maxPatchBytes).text : '(patch file missing)';
+  return [
+    `Approve immutable_paths unlock for study ${study.id} (${study.title})?`,
+    `Protocol epoch bump: ${oldEpoch} -> ${oldEpoch + 1} (pre-fix vs post-fix runs become not_directly_comparable)`,
+    `Reason: ${proposal.reason}`,
+    `Proposed by: ${proposal.proposed_by} at ${proposal.proposed_at}`,
+    `Patch: ${proposal.patch_path} (sha256: ${proposal.patch_sha256})`,
+    '',
+    'Patch preview:',
+    preview,
+  ].join('\n');
+}
+
+export interface AutonomousLoopResult {
+  study_id: string;
+  iterations_executed: number;
+  stopped_reason: StudyNextAction | 'max_iterations_reached';
+  packets: StudyStatePacket[];
+  final_packet: StudyStatePacket;
+}
+
+/**
+ * Context-resetting outer autonomous study loop.
+ * Builds a fresh bounded state packet on every iteration and invokes `runIteration(packet)`
+ * with zero carried-over chat history, stopping automatically on approval/unlock/budget gates.
+ */
+export async function runAutonomousStudyLoop(
+  store: Store,
+  studyId: string,
+  options: {
+    maxIterations?: number;
+    runIteration: (packet: StudyStatePacket) => Promise<void>;
+  },
+): Promise<AutonomousLoopResult> {
+  const maxIter = Math.max(1, Math.min(100, options.maxIterations ?? 10));
+  const packets: StudyStatePacket[] = [];
+  let executed = 0;
+
+  while (executed < maxIter) {
+    const packet = buildStudyStatePacket(store, studyId);
+    packets.push(packet);
+    if (!packet.can_continue) {
+      return {
+        study_id: studyId,
+        iterations_executed: executed,
+        stopped_reason: packet.next_action,
+        packets,
+        final_packet: packet,
+      };
+    }
+    await options.runIteration(packet);
+    executed += 1;
+  }
+
+  const finalPacket = buildStudyStatePacket(store, studyId);
+  return {
+    study_id: studyId,
+    iterations_executed: executed,
+    stopped_reason: finalPacket.can_continue ? 'max_iterations_reached' : finalPacket.next_action,
+    packets,
+    final_packet: finalPacket,
   };
 }

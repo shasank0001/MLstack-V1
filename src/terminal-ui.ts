@@ -2,12 +2,14 @@ import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionContext, ExtensionFactory } from '@earendil-works/pi-coding-agent';
 import type { Confirm } from './agent.js';
 import type { Store } from './store.js';
+import { buildStudyStatePacket } from './study-driver.js';
 import { currentWakeupOffset, formatWakeupNotification, readNewWakeups } from './wakeups.js';
 import { parseWorkflow, tokenize, workflowCompletions, workflowHelp, workflowPrompt, type WorkflowAccess } from './workflows.js';
 
 /** Native Pi commands remain native. MLStack operations use their existing CLI names. */
 export const workbenchCommands = [
-  'init', 'study', 'studies', 'runs', 'status', 'propose', 'show', 'approve', 'launch', 'run', 'logs',
+  'init', 'study', 'studies', 'study-approve', 'study-unlock', 'study-step', 'runs', 'runs-tree',
+  'status', 'propose', 'show', 'approve', 'launch', 'run', 'logs',
   'ingest', 'sync-mlflow', 'capture-artifacts', 'import-mlflow', 'compare', 'inspect', 'wait',
   'models', 'research', 'export-research', 'memory', 'cancel', 'events',
 ] as const;
@@ -83,9 +85,9 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
         return { action: 'handled' };
       }
       if (event.text.startsWith('/skill:')) {
-        const match = /^\/skill:(ml-research)(?:\s+([\s\S]*))?$/.exec(event.text);
-        if (!match) { output('Only the bundled ml-research skill is available.'); return { action: 'handled' }; }
-        return { action: 'transform', text: workflowPrompt({ route: 'auto', mode: options.access.mode, request: match[2] || 'Use the requested bundled skill for this project context.' }), images: event.images };
+        const match = /^\/skill:(ml-research|researcher)(?:\s+([\s\S]*))?$/.exec(event.text);
+        if (!match) { output('Only the bundled ml-research and researcher skills are available.'); return { action: 'handled' }; }
+        return { action: 'transform', text: workflowPrompt({ route: 'auto', mode: options.access.mode, request: match[2] || `Use the requested bundled ${match[1]} skill for this project context.` }), images: event.images };
       }
       // Native/registered slash commands are dispatched by Pi before this hook.
       // Do not turn an unknown command into a model instruction.
@@ -139,8 +141,33 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
         description: `MLStack ${name} operation`,
         handler: async (args, ctx) => {
           const confirm = bind(ctx);
-          try { await options.executeCommand([name, ...tokenize(args)], confirm, output); }
-          catch (error) { output(error instanceof Error ? error.message : String(error)); }
+          try {
+            const tokens = tokenize(args);
+            if (name === 'study-step' && tokens.includes('--run')) {
+              const studyId = tokens.find(t => !t.startsWith('-'));
+              if (!studyId) throw new Error('Usage: /study-step <study_id> [--run]');
+              const packet = buildStudyStatePacket(options.store, studyId);
+              if (packet.next_action === 'paused_awaiting_unlock') {
+                await options.executeCommand(['study-unlock', studyId], confirm, output);
+                return;
+              }
+              if (packet.next_action === 'needs_approval') {
+                await options.executeCommand(['study-approve', studyId], confirm, output);
+                return;
+              }
+              if (!packet.can_continue) {
+                output(JSON.stringify({ study_id: studyId, next_action: packet.next_action, reason: packet.next_action_reason }, null, 2));
+                return;
+              }
+              if (options.access.mode !== 'act') {
+                output(`Study ${studyId} is ready for iteration #${packet.iteration}, but host mode is ${options.access.mode}. Switch with /ml --act before running an autonomous iteration.\n\n${packet.prompt}`);
+                return;
+              }
+              pi.sendUserMessage(packet.prompt, { deliverAs: 'followUp' });
+              return;
+            }
+            await options.executeCommand([name, ...tokens], confirm, output);
+          } catch (error) { output(error instanceof Error ? error.message : String(error)); }
         },
       });
     }
