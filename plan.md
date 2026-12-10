@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **v0.8 — Autonomous Study Driver, Core Agent Upgrade & Review Hardening complete** (107/107 passing tests, 0 skipped; Opus + Neon review fixes applied; ready for `v0.9 → v1.0`). Last updated: 10 December 2026.
+Status: **v1.0 — Complete Single-Machine ML Experiment Control Plane & Autonomous Study Loop complete** (109/109 passing tests, 0 skipped; RTX 5060 GPU autonomous study demo + offline-replayable ledger bundle verified). Last updated: 10 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
@@ -323,11 +323,21 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
   - Hardened `verifyWorktreeLocks` against `.gitignore`d files (`__pycache__/*.pyc`, `.env`), validated `approveStudyUnlock` staged diffs strictly against `immutable_paths` regular files, pinned optional `metric`/`direction`/`protocol` + restricted `metrics_file` on autonomous studies, fixed dangling-symlink checks and stale `.ledger-migrate.lock` recovery, shortened `launch()` SQLite `BEGIN IMMEDIATE` hold time, deduplicated JSONL/dual-file ingestion, fixed CPU-tick idle watchdog when DataLoader workers exit, protected `unknown` runs in `applyRetentionPolicy`, fixed custom async `TelemetrySink` dispatch, wired `experiment_run` for autonomous studies, and implemented Pi `/study-step --run`, `/study-approve`, `/study-unlock` modals, and `runPiAutonomousStudy`.
   - Noted environment boundaries honestly: GPU telemetry uses `nvidia-smi` polling (not embedded NVML C bindings), and `symlink_caches` rely on host directory permissions / OS mounts rather than kernel read-only bind mounts.
 
-### v0.9 → v1.0 — `mlctl inspect`, Hardening & Final-Year Demo
+### v0.9 → v1.0 — `mlctl inspect`, Hardening & Final-Year Demo (Completed 10 December 2026)
 
-- [ ] Implement fast-cached `mlctl inspect` in MLStack's isolated Python env (schema, nulls, cardinality, class balance, memory footprint, 3 sample rows in <300 tokens; cached by `realpath + size_bytes + mtime_ns + head 64 KB + tail 64 KB` hash).
-- [ ] Optionally add `Perf Optimizer` and `Data Curator` profiles once `Researcher` is proven on the real-repo benchmark.
-- [ ] Execute full real-repo autonomous study demo (including watchdog kill recovery and multi-seed winner) and archive an offline-replayable `.mlstack/ledger.db` demo bundle.
+- [x] Implement fast-cached `mlctl inspect` in MLStack's isolated Python env (schema, nulls, cardinality, class balance, memory footprint, 3 sample rows in <300 tokens; cached by `realpath + size_bytes + mtime_ns + head 64 KB + tail 64 KB` hash).
+- [x] Add declarative `Perf Optimizer` and `Data Curator` profiles (`profiles/perf-optimizer/`, `profiles/data-curator/`) alongside `Researcher`, wired into `mlctl profile list|show` and Pi's bundled skill allowlist.
+- [x] Execute full real-repo autonomous study demo (including Tier 1 `nan_inf` watchdog kill recovery and 2-seed winner promotion via `MLSTACK_SEED`) on RTX 5060 GPU and archive an offline-replayable `.mlstack/ledger.db` demo bundle (`work/demo-bundle-v10/` + verified summary in `docs/demo-v10.json`).
+
+#### v1.0 Final Verification & Real GPU Demo Notes (10 December 2026)
+
+- **Deterministic & integration suite:** `npm run check` and `npm test` pass **109/109** tests (0 failed, 0 skipped), including real local MLflow sync/import/retry, fast-cached `mlctl inspect` (<300 tokens, head+tail cache invalidation), all 3 declarative profiles, and post-review security/watchdog/two-phase regressions.
+- **Real GPU autonomous study demo (`work/demo-bundle-v10`, evidence in `docs/demo-v10.json`):** Executed end-to-end via `mlctl --json` on NVIDIA GeForce RTX 5060 Laptop GPU (`torch 2.8.0+cu128`, CUDA) on TinyShakespeare nanoGPT with locked `eval.py`, mutable `train.py`, symlinked `datasets/`, two-phase `train → eval`, and `promote_after_seeds: 2`:
+  - `mlctl inspect`: 40,000 lines inspected in 564 chars (~140 tokens); cache miss → hit verified (`cached: true`).
+  - Baseline (`run-cd02b497-4c7`, seed 42): `val_loss = 2.449232`, `peak_vram_mib = 511`, `steps_per_sec = 68.767`, `flags = ["loss_decreasing"]`.
+  - Watchdog kill (`run-18a3d32e-899`, `lr=50.0` unclipped): stopped live by Tier 1 `nan_inf` watchdog (`status = cancelled`, `flags = ["watchdog:nan_inf"]`), logged wakeup to `.mlstack/wakeups.jsonl`, and surfaced cleanly in `mlctl study step`.
+  - Multi-seed winner (`run-4fdaa4c9-33b` seed 42 & `run-f5f7b087-851` seed 43 via `MLSTACK_SEED`): identical `source_digest`, mean `val_loss = 1.746485` (`delta = -0.702747` vs baseline), promoted via `mlctl study promote`, `eval_peeks = 3`.
+  - Retention & offline replay: `mlctl study prune` reclaimed losing/killed worktrees after archiving `diff.patch`, `metrics.snapshot.json`, and `diagnostics.json`; `work/demo-bundle-v10/.mlstack/ledger.db` (104 KB) replays offline via read-only WAL `mlctl status`, `runs tree`, `study step`, and `compare`.
 
 ### v2.0 — Remote Compute & Parallel Multi-Agent Studies (Deferred)
 

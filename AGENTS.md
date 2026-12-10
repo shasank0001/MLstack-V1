@@ -35,7 +35,8 @@ npm run demo           # Synthetic CPU PyTorch demo (output in work/demos/)
 | `src/terminal-ui.ts`, `src/wakeups.ts` | Pi extension hooks, slash commands, approval dialogs, `.mlstack/wakeups.jsonl` notifications, bang-shell and session-import guards |
 | `src/core.ts`, `src/store.ts` | SQLite `ledger.db` (WAL), studies, run proposals/approvals, metrics validation/JSONL, `eval_peeks`, comparisons |
 | `src/study.ts`, `src/study-driver.ts`, `src/worktree.ts`, `src/compare.ts` | Autonomous study mode, context-resetting `study step` state packet, git worktree isolation, file-tier locks, unlock escape hatch, deterministic statistical `compare` |
-| `profiles/researcher/`, `src/profile.ts` | Declarative `Researcher` profile (`profile.yaml`, `SKILL.md`, `AGENTS.md` shim) for Pi, Claude Code, and Codex |
+| `profiles/`, `src/profile.ts` | Declarative profiles (`researcher`, `perf-optimizer`, `data-curator`) with `profile.yaml`, `SKILL.md`, and `AGENTS.md` shim for Pi, Claude Code, and Codex |
+| `src/dataset-inspect.ts`, `python/dataset_inspect.py` | Fast-cached `mlctl inspect` (<300 tokens; `realpath + size_bytes + mtime_ns + head/tail 64 KB` hash cache) |
 | `src/provenance.ts`, `src/evidence.ts`, `src/artifacts.ts` | Source digests, immutable evidence artifacts, capture manifests, GPU/lockfile env probing |
 | `src/inspection.ts` | Bounded run inspection, log tails, compatibility facts, read-only queries |
 | `src/memory.ts`, `src/research.ts` | Scoped local SQLite context memory (`user`/`project`) and freeform `research/**/*.md` discovery |

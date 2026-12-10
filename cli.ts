@@ -32,7 +32,7 @@ const options = {
   scope: { type: 'string' }, key: { type: 'string' }, text: { type: 'string' }, query: { type: 'string' }, refresh: { type: 'boolean' }, plain: { type: 'boolean' },
   reject: { type: 'boolean' }, reason: { type: 'string' },
 } as const;
-const help = `MLStack 0.8 — local ML experiment workbench
+const help = `MLStack 1.0 — local ML experiment workbench
 
 Usage: npm start -- --project /path/to/repository COMMAND [options]
 Without a command, opens the workbench. Commands work without model credentials.

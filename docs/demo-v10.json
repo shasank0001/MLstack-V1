@@ -1,0 +1,367 @@
+{
+  "generated_at": "2026-12-10T14:20:41.503Z",
+  "demo_bundle_path": "work/demo-bundle-v10",
+  "offline_replay_commands": [
+    "node dist/mlctl.js status --project work/demo-bundle-v10 --json",
+    "node dist/mlctl.js runs tree --project work/demo-bundle-v10 --json",
+    "node dist/mlctl.js study step study-71e5627d-16c --project work/demo-bundle-v10 --json",
+    "node dist/mlctl.js compare --project work/demo-bundle-v10 --baseline run-cd02b497-4c7 --candidate run-4fdaa4c9-33b,run-f5f7b087-851 --json"
+  ],
+  "inspect_cache_check": {
+    "first_cached": false,
+    "second_cached": true,
+    "cache_key": "85716c91034a7657e5da59bf78fe7da158eae6f55ce83fee5662cb2277be398c",
+    "format": "text",
+    "rows": 40000,
+    "size_bytes": 1115394,
+    "serialized_chars": 564
+  },
+  "study_id": "study-71e5627d-16c",
+  "runs": {
+    "baseline": {
+      "id": "run-cd02b497-4c7",
+      "status": "completed",
+      "diagnostics": {
+        "schema_version": 1,
+        "run_id": "run-cd02b497-4c7",
+        "generated_at": "2026-12-10T14:20:01.853Z",
+        "loss_metric": "train_loss",
+        "loss_slope_overall": -0.004598,
+        "loss_slope_early": -0.010902,
+        "loss_slope_late": -0.000713,
+        "train_val_gap": 0.00972,
+        "total_steps": 300,
+        "steps_per_sec": 68.767,
+        "wall_time_sec": 7.86,
+        "peak_vram_mib": 511,
+        "mean_gpu_util_pct": 69,
+        "watchdog_trigger": null,
+        "flags": [
+          "loss_decreasing"
+        ]
+      }
+    },
+    "watchdog_killed": {
+      "id": "run-18a3d32e-899",
+      "status": "cancelled",
+      "watchdog_trigger": {
+        "tier": 1,
+        "code": "nan_inf",
+        "reason": "NaN/Inf loss detected in process logs: train_loss=nan",
+        "triggered_at": "2026-12-10T14:20:04.894Z",
+        "evidence": {
+          "match": "train_loss=nan"
+        }
+      },
+      "diagnostics": {
+        "schema_version": 1,
+        "run_id": "run-18a3d32e-899",
+        "generated_at": "2026-12-10T14:20:05.114Z",
+        "loss_metric": null,
+        "loss_slope_overall": null,
+        "loss_slope_early": null,
+        "loss_slope_late": null,
+        "train_val_gap": null,
+        "total_steps": 1,
+        "steps_per_sec": null,
+        "wall_time_sec": 2.27,
+        "peak_vram_mib": 511,
+        "mean_gpu_util_pct": 13,
+        "watchdog_trigger": {
+          "tier": 1,
+          "code": "nan_inf",
+          "reason": "NaN/Inf loss detected in process logs: train_loss=nan",
+          "triggered_at": "2026-12-10T14:20:04.894Z",
+          "evidence": {
+            "match": "train_loss=nan"
+          }
+        },
+        "flags": [
+          "watchdog:nan_inf"
+        ]
+      },
+      "surfaced_in_study_step_flags": [
+        "watchdog:nan_inf"
+      ]
+    },
+    "winner_seed_42": {
+      "id": "run-4fdaa4c9-33b",
+      "status": "completed",
+      "source_digest": "272f354c8cc8d16d3aea8d5e0b425e0c241190b9696fad10ad8a93a79be9490f",
+      "diff_stats": {
+        "lines_added": 3,
+        "lines_removed": 3,
+        "files_changed": 1,
+        "patch_path": ".mlstack/runs/run-4fdaa4c9-33b/diff.patch"
+      },
+      "diagnostics": {
+        "schema_version": 1,
+        "run_id": "run-4fdaa4c9-33b",
+        "generated_at": "2026-12-10T14:20:22.870Z",
+        "loss_metric": "train_loss",
+        "loss_slope_overall": -0.003633,
+        "loss_slope_early": -0.007749,
+        "loss_slope_late": -0.000939,
+        "train_val_gap": 0.135289,
+        "total_steps": 500,
+        "steps_per_sec": 37.479,
+        "wall_time_sec": 17.05,
+        "peak_vram_mib": 679,
+        "mean_gpu_util_pct": 85.4,
+        "watchdog_trigger": null,
+        "flags": [
+          "loss_decreasing"
+        ]
+      }
+    },
+    "winner_seed_43": {
+      "id": "run-f5f7b087-851",
+      "status": "completed",
+      "source_digest": "272f354c8cc8d16d3aea8d5e0b425e0c241190b9696fad10ad8a93a79be9490f",
+      "diff_stats": {
+        "lines_added": 3,
+        "lines_removed": 3,
+        "files_changed": 1,
+        "patch_path": ".mlstack/runs/run-f5f7b087-851/diff.patch"
+      },
+      "diagnostics": {
+        "schema_version": 1,
+        "run_id": "run-f5f7b087-851",
+        "generated_at": "2026-12-10T14:20:41.056Z",
+        "loss_metric": "train_loss",
+        "loss_slope_overall": -0.003677,
+        "loss_slope_early": -0.007652,
+        "loss_slope_late": -0.000948,
+        "train_val_gap": 0.13374,
+        "total_steps": 500,
+        "steps_per_sec": 37.142,
+        "wall_time_sec": 17.41,
+        "peak_vram_mib": 679,
+        "mean_gpu_util_pct": 88.6,
+        "watchdog_trigger": null,
+        "flags": [
+          "loss_decreasing"
+        ]
+      }
+    }
+  },
+  "comparison": {
+    "compatibility": "comparable",
+    "reasons": [],
+    "metric": "val_loss",
+    "direction": "minimize",
+    "protocol_epoch": 1,
+    "aggregation_point": "final",
+    "paired": false,
+    "n_baseline": 1,
+    "n_candidate": 2,
+    "n": 1,
+    "rng_seed": 20261210,
+    "baseline_values": [
+      {
+        "run_id": "run-cd02b497-4c7",
+        "seed": 42,
+        "value": 2.449232
+      }
+    ],
+    "candidate_values": [
+      {
+        "run_id": "run-4fdaa4c9-33b",
+        "seed": 42,
+        "value": 1.733805
+      },
+      {
+        "run_id": "run-f5f7b087-851",
+        "seed": 43,
+        "value": 1.759165
+      }
+    ],
+    "baseline_mean": 2.449232,
+    "candidate_mean": 1.746485,
+    "delta": -0.7027469999999998,
+    "bootstrap_ci": null,
+    "ci_omitted_reason": "omitted when n < 5 (observed n=1)",
+    "tie_breaker_diff": null
+  },
+  "promotion": {
+    "eligible": true,
+    "reasons": [],
+    "required_seeds": 2,
+    "observed_distinct_seeds": 2,
+    "candidate_run_ids": [
+      "run-4fdaa4c9-33b",
+      "run-f5f7b087-851"
+    ],
+    "baseline_run_ids": [
+      "run-cd02b497-4c7"
+    ],
+    "promoted_run_id": "run-4fdaa4c9-33b",
+    "delta": -0.7027469999999998
+  },
+  "retention": {
+    "study_id": "study-71e5627d-16c",
+    "keep_top_k": 2,
+    "dry_run": false,
+    "kept_checkpoints": [
+      "run-4fdaa4c9-33b",
+      "run-f5f7b087-851"
+    ],
+    "pruned_checkpoints": [
+      "run-cd02b497-4c7"
+    ],
+    "kept_worktrees": [
+      "run-4fdaa4c9-33b",
+      "run-f5f7b087-851"
+    ],
+    "pruned_worktrees": [
+      "run-cd02b497-4c7",
+      "run-18a3d32e-899"
+    ],
+    "skipped_unarchived_worktrees": [],
+    "bytes_freed": 3336325
+  },
+  "eval_peeks": [
+    {
+      "split_key": "adafbeb3c67fd0b1de4f02e9a1dbf58a278a4c77146fddc433f8a30a5233787c",
+      "dataset_version": "tinyshakespeare-v1",
+      "split_digest": "sha256:tinyshakespeare-val-10pct",
+      "split_role": "validation",
+      "peek_count": 3,
+      "first_peeked_at": "2026-12-10T14:20:01.849Z",
+      "last_peeked_at": "2026-12-10T14:20:41.045Z",
+      "run_ids": [
+        "run-cd02b497-4c7",
+        "run-4fdaa4c9-33b",
+        "run-f5f7b087-851"
+      ]
+    }
+  ],
+  "wakeups_count": 5,
+  "runs_tree": [
+    {
+      "id": "run-cd02b497-4c7",
+      "name": "baseline-lr3e-4-emb128",
+      "study_id": "study-71e5627d-16c",
+      "parent_run_id": null,
+      "status": "completed",
+      "protocol_epoch": 1,
+      "metric": "val_loss",
+      "final_value": 2.449232,
+      "delta_vs_parent": null,
+      "worktree_branch": "mlstack/run-run-cd02b497-4c7",
+      "diff_stats": {
+        "lines_added": 0,
+        "lines_removed": 0,
+        "files_changed": 0,
+        "patch_path": ".mlstack/runs/run-cd02b497-4c7/diff.patch"
+      },
+      "diagnostics_summary": {
+        "flags": [
+          "loss_decreasing"
+        ],
+        "peak_vram_mib": 511,
+        "steps_per_sec": 68.767,
+        "loss_slope_overall": -0.004598,
+        "train_val_gap": 0.00972
+      },
+      "children": [
+        {
+          "id": "run-18a3d32e-899",
+          "name": "divergent-lr50-unclipped",
+          "study_id": "study-71e5627d-16c",
+          "parent_run_id": "run-cd02b497-4c7",
+          "status": "cancelled",
+          "protocol_epoch": 1,
+          "metric": "val_loss",
+          "final_value": null,
+          "delta_vs_parent": null,
+          "worktree_branch": "mlstack/run-run-18a3d32e-899",
+          "diff_stats": {
+            "lines_added": 2,
+            "lines_removed": 2,
+            "files_changed": 1,
+            "patch_path": ".mlstack/runs/run-18a3d32e-899/diff.patch"
+          },
+          "diagnostics_summary": {
+            "flags": [
+              "watchdog:nan_inf"
+            ],
+            "peak_vram_mib": 511,
+            "steps_per_sec": null,
+            "loss_slope_overall": null,
+            "train_val_gap": null
+          },
+          "children": []
+        },
+        {
+          "id": "run-4fdaa4c9-33b",
+          "name": "tuned-lr1.5e-3-emb192-s42",
+          "study_id": "study-71e5627d-16c",
+          "parent_run_id": "run-cd02b497-4c7",
+          "status": "completed",
+          "protocol_epoch": 1,
+          "metric": "val_loss",
+          "final_value": 1.733805,
+          "delta_vs_parent": -0.7154269999999998,
+          "worktree_branch": "mlstack/run-run-4fdaa4c9-33b",
+          "diff_stats": {
+            "lines_added": 3,
+            "lines_removed": 3,
+            "files_changed": 1,
+            "patch_path": ".mlstack/runs/run-4fdaa4c9-33b/diff.patch"
+          },
+          "diagnostics_summary": {
+            "flags": [
+              "loss_decreasing"
+            ],
+            "peak_vram_mib": 679,
+            "steps_per_sec": 37.479,
+            "loss_slope_overall": -0.003633,
+            "train_val_gap": 0.135289
+          },
+          "children": []
+        },
+        {
+          "id": "run-f5f7b087-851",
+          "name": "tuned-lr1.5e-3-emb192-s43",
+          "study_id": "study-71e5627d-16c",
+          "parent_run_id": "run-cd02b497-4c7",
+          "status": "completed",
+          "protocol_epoch": 1,
+          "metric": "val_loss",
+          "final_value": 1.759165,
+          "delta_vs_parent": -0.6900669999999998,
+          "worktree_branch": "mlstack/run-run-f5f7b087-851",
+          "diff_stats": {
+            "lines_added": 3,
+            "lines_removed": 3,
+            "files_changed": 1,
+            "patch_path": ".mlstack/runs/run-f5f7b087-851/diff.patch"
+          },
+          "diagnostics_summary": {
+            "flags": [
+              "loss_decreasing"
+            ],
+            "peak_vram_mib": 679,
+            "steps_per_sec": 37.142,
+            "loss_slope_overall": -0.003677,
+            "train_val_gap": 0.13374
+          },
+          "children": []
+        }
+      ]
+    }
+  ],
+  "final_step_state": {
+    "iteration": 4,
+    "next_action": "ready_for_iteration",
+    "best_run": {
+      "id": "run-4fdaa4c9-33b",
+      "name": "tuned-lr1.5e-3-emb192-s42",
+      "metric": "val_loss",
+      "value": 1.733805,
+      "protocol_epoch": 1
+    },
+    "runs_remaining": 5
+  }
+}
