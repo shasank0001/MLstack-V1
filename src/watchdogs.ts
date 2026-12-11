@@ -494,6 +494,9 @@ export interface Tier2Input {
   primaryMetric: string;
   direction: 'maximize' | 'minimize';
   baselinePoints?: MetricPoint[];
+  peerCurves?: MetricPoint[][];
+  runElapsedSec?: number;
+  maxWallTimeSec?: number;
   studyWallTimeSec?: number;
   maxTotalWallTimeSec?: number;
   config?: WatchdogConfig;
@@ -576,45 +579,108 @@ export function evaluateTier2Watchdogs(input: Tier2Input): WatchdogTrigger | nul
     }
   }
 
-  // 4. Opt-in 25% baseline pruning (disabled by default; sign-safe for negative/zero values and step-aligned)
+  // 4. Opt-in 25% baseline pruning (disabled by default; sign-safe; supports step or wall_time alignment)
   if (cfg.enable_baseline_pruning && input.baselinePoints && input.baselinePoints.length > 0) {
     const frac = cfg.prune_after_fraction ?? 0.25;
     const margin = cfg.prune_margin_fraction ?? 0.25;
+    const align = cfg.baseline_prune_align ?? 'step';
     const baseSeries = input.baselinePoints.filter(p => p.name === input.primaryMetric).sort((a, b) => a.step - b.step);
     const curSeries = input.points.filter(p => p.name === input.primaryMetric).sort((a, b) => a.step - b.step);
     if (baseSeries.length > 0 && curSeries.length > 0) {
-      const baseMaxStep = baseSeries.at(-1)!.step;
       const curLatest = curSeries.at(-1)!;
-      if (baseMaxStep > 0 && curLatest.step >= baseMaxStep * frac) {
-        // Align baseline reference at or below curLatest.step (never compare early candidate step to final converged baseline step).
-        let baseRef: MetricPoint | null = null;
-        for (const bp of baseSeries) {
-          if (bp.step <= curLatest.step) baseRef = bp;
-          else break;
-        }
-        if (baseRef && Math.abs(baseRef.value) > 1e-12) {
-          const baseVal = baseRef.value;
-          const curVal = curLatest.value;
-          const deltaMargin = Math.abs(baseVal) * margin;
-          const worse = input.direction === 'minimize'
-            ? curVal > baseVal + deltaMargin
-            : curVal < baseVal - deltaMargin;
-          if (worse) {
-            return {
-              tier: 2,
-              code: 'baseline_pruned',
-              reason: `Opt-in baseline pruning: ${input.primaryMetric}=${curVal} at step ${curLatest.step} is >${Math.round(margin * 100)}% worse than baseline ${baseVal} (step ${baseRef.step})`,
-              triggered_at: now(),
-              evidence: {
-                metric: input.primaryMetric,
-                step: curLatest.step,
-                baseline_step: baseRef.step,
-                current_value: curVal,
-                baseline_value: baseVal,
-                margin_fraction: margin,
-              },
-            };
+      let baseRef: MetricPoint | null = null;
+      let passedThreshold = false;
+      if (align === 'wall_time' && baseSeries[0]!.timestamp !== undefined && baseSeries.at(-1)!.timestamp !== undefined &&
+          curSeries[0]!.timestamp !== undefined && curLatest.timestamp !== undefined) {
+        const baseSpanMs = baseSeries.at(-1)!.timestamp! - baseSeries[0]!.timestamp!;
+        const curElapsedMs = curLatest.timestamp! - curSeries[0]!.timestamp!;
+        if (baseSpanMs > 0 && curElapsedMs >= baseSpanMs * frac) {
+          passedThreshold = true;
+          for (const bp of baseSeries) {
+            if ((bp.timestamp ?? 0) - baseSeries[0]!.timestamp! <= curElapsedMs) baseRef = bp;
+            else break;
           }
+        }
+      } else {
+        const baseMaxStep = baseSeries.at(-1)!.step;
+        if (baseMaxStep > 0 && curLatest.step >= baseMaxStep * frac) {
+          passedThreshold = true;
+          for (const bp of baseSeries) {
+            if (bp.step <= curLatest.step) baseRef = bp;
+            else break;
+          }
+        }
+      }
+      if (passedThreshold && baseRef && Math.abs(baseRef.value) > 1e-12) {
+        const baseVal = baseRef.value;
+        const curVal = curLatest.value;
+        const deltaMargin = Math.abs(baseVal) * margin;
+        const worse = input.direction === 'minimize'
+          ? curVal > baseVal + deltaMargin
+          : curVal < baseVal - deltaMargin;
+        if (worse) {
+          return {
+            tier: 2,
+            code: 'baseline_pruned',
+            reason: `Opt-in baseline pruning (${align}): ${input.primaryMetric}=${curVal} at step ${curLatest.step} is >${Math.round(margin * 100)}% worse than baseline ${baseVal} (step ${baseRef.step})`,
+            triggered_at: now(),
+            evidence: {
+              align,
+              metric: input.primaryMetric,
+              step: curLatest.step,
+              baseline_step: baseRef.step,
+              current_value: curVal,
+              baseline_value: baseVal,
+              margin_fraction: margin,
+            },
+          };
+        }
+      }
+    }
+  }
+
+  // 5. Opt-in wall-time rung ASHA-lite pruning against >=3 completed peer curves in the same epoch
+  if (cfg.asha_rungs && cfg.asha_rungs.length > 0 && input.peerCurves && input.peerCurves.length >= 3 &&
+      input.runElapsedSec !== undefined && input.maxWallTimeSec && input.maxWallTimeSec > 0) {
+    const curSeries = input.points.filter(p => p.name === input.primaryMetric).sort((a, b) => a.step - b.step);
+    const curLatest = curSeries.at(-1);
+    if (curLatest) {
+      const sortedRungs = [...cfg.asha_rungs].filter(r => r > 0 && r < 1).sort((a, b) => a - b);
+      for (const rung of sortedRungs) {
+        const rungSec = input.maxWallTimeSec * rung;
+        if (input.runElapsedSec < rungSec) continue;
+        const peerVals: number[] = [];
+        for (const peerPts of input.peerCurves) {
+          const ps = peerPts.filter(p => p.name === input.primaryMetric).sort((a, b) => a.step - b.step);
+          if (ps.length === 0) continue;
+          const t0 = ps[0]!.timestamp;
+          let ref: MetricPoint | null = null;
+          if (t0 !== undefined) {
+            for (const pt of ps) {
+              if (pt.timestamp !== undefined && (pt.timestamp - t0) / 1000 <= rungSec) ref = pt;
+            }
+          }
+          ref = ref ?? ps[Math.min(ps.length - 1, Math.floor((ps.length - 1) * rung))]!;
+          peerVals.push(ref.value);
+        }
+        if (peerVals.length < 3) continue;
+        peerVals.sort((a, b) => a - b);
+        const median = peerVals[Math.floor(peerVals.length / 2)]!;
+        const bottomHalf = input.direction === 'minimize' ? curLatest.value > median : curLatest.value < median;
+        if (bottomHalf) {
+          return {
+            tier: 2,
+            code: 'baseline_pruned',
+            reason: `ASHA-lite rung (${Math.round(rung * 100)}% wall time): ${input.primaryMetric}=${curLatest.value} trails peer median ${median} across ${peerVals.length} peers`,
+            triggered_at: now(),
+            evidence: {
+              asha_rung: rung,
+              metric: input.primaryMetric,
+              current_value: curLatest.value,
+              peer_median: median,
+              peer_count: peerVals.length,
+            },
+          };
         }
       }
     }

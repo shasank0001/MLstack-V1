@@ -57,6 +57,7 @@ async function runPhase(
   phaseMetricsJsonlPath: string,
   telemetry: TelemetryCollector,
   baselinePoints: MetricPoint[],
+  peerCurves: MetricPoint[][],
 ): Promise<PhaseResult> {
   let pollTimer: NodeJS.Timeout | undefined;
   let escalation: NodeJS.Timeout | undefined;
@@ -249,6 +250,9 @@ async function runPhase(
                     primaryMetric: run.spec.metric,
                     direction: run.spec.direction,
                     baselinePoints,
+                    peerCurves,
+                    runElapsedSec: samplePhaseElapsedSec,
+                    maxWallTimeSec: study.config?.max_wall_time_sec ?? timeoutSeconds,
                     studyWallTimeSec: studyWallSec,
                     maxTotalWallTimeSec: study.config?.max_total_wall_time_sec,
                     config: wdConfig,
@@ -354,6 +358,17 @@ async function main() {
     }
   }
 
+  // Load peer curves if opt-in ASHA-lite rungs are enabled.
+  const peerCurves: MetricPoint[][] = [];
+  if (study.config?.watchdogs?.asha_rungs?.length) {
+    const epoch = run.protocol_epoch ?? 1;
+    for (const peer of store.runsForStudy(study.id)) {
+      if (peer.id === run.id || peer.status !== 'completed' || peer.ingestion !== 'complete') continue;
+      if ((peer.protocol_epoch ?? 1) !== epoch || peer.spec.metric !== run.spec.metric) continue;
+      try { peerCurves.push(metricPoints(store, peer)); } catch { /* Skip unreadable peer. */ }
+    }
+  }
+
   const verifyPreLaunch = () => {
     if (study.mode === 'autonomous') {
       const freshStudy = store.study(run.study_id);
@@ -418,7 +433,7 @@ async function main() {
 
     const trainResult = await runPhase(
       store, jobId, run, study, run.spec.command, execCwd, trainEnv,
-      [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, false, trainJsonl, telemetry, baselinePoints,
+      [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, false, trainJsonl, telemetry, baselinePoints, peerCurves,
     );
 
     let finalResult = trainResult;
@@ -435,7 +450,7 @@ async function main() {
       } else {
         finalResult = await runPhase(
           store, jobId, run, study, run.spec.eval_command, execCwd, evalEnv,
-          [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, true, jsonlPath, telemetry, baselinePoints,
+          [handles[0]!, handles[1]!], executionStart, run.spec.timeout_seconds, true, jsonlPath, telemetry, baselinePoints, peerCurves,
         );
       }
     }

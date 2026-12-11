@@ -22,6 +22,8 @@ export interface StatisticalComparison {
   baseline_mean: number | null;
   candidate_mean: number | null;
   delta: number | null;
+  probability_of_improvement: number | null;
+  paired_permutation_p_value: number | null;
   bootstrap_ci: { lower: number; upper: number; level: number; resamples: number } | null;
   ci_omitted_reason: string | null;
   tie_breaker_diff: {
@@ -54,6 +56,47 @@ function aggregateMetric(points: MetricPoint[], metric: string, direction: 'maxi
 }
 
 const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+/** RLiable-style pairwise Probability of Improvement: P(candidate beats baseline), ties count as 0.5. */
+function probabilityOfImprovement(baseline: number[], candidate: number[], direction: 'maximize' | 'minimize'): number | null {
+  if (baseline.length === 0 || candidate.length === 0) return null;
+  let wins = 0;
+  const total = baseline.length * candidate.length;
+  for (const b of baseline) {
+    for (const c of candidate) {
+      if (Math.abs(c - b) <= 1e-12) wins += 0.5;
+      else if (direction === 'maximize' ? c > b : c < b) wins += 1;
+    }
+  }
+  return Math.round((wins / total) * 1e6) / 1e6;
+}
+
+/** Non-parametric two-sided paired sign-flip permutation test (exact for n <= 12, seeded Monte Carlo for n > 12). */
+function pairedPermutationPValue(baseline: number[], candidate: number[], rngSeed: number, resamples = 2000): number | null {
+  const n = baseline.length;
+  if (n < 2 || candidate.length !== n) return null;
+  const diffs = baseline.map((b, i) => candidate[i]! - b);
+  const obs = Math.abs(mean(diffs));
+  if (obs <= 1e-12) return 1;
+  if (n <= 12) {
+    const total = 1 << n;
+    let extreme = 0;
+    for (let mask = 0; mask < total; mask++) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += ((mask >> i) & 1) ? diffs[i]! : -diffs[i]!;
+      if (Math.abs(sum / n) >= obs - 1e-12) extreme += 1;
+    }
+    return Math.round((extreme / total) * 1e6) / 1e6;
+  }
+  const rand = mulberry32(rngSeed ^ 0x9E3779B9);
+  let extreme = 0;
+  for (let b = 0; b < resamples; b++) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += rand() < 0.5 ? diffs[i]! : -diffs[i]!;
+    if (Math.abs(sum / n) >= obs - 1e-12) extreme += 1;
+  }
+  return Math.round(((extreme + 1) / (resamples + 1)) * 1e6) / 1e6;
+}
 
 function bootstrapDeltaCI(
   baseline: number[],
@@ -250,6 +293,12 @@ export function compareRunsStatistical(
   const delta = baselineMean !== null && candidateMean !== null && compatibility !== 'not_directly_comparable'
     ? candidateMean - baselineMean
     : null;
+  const probImprove = compatibility !== 'not_directly_comparable' && nBaseline > 0 && nCandidate > 0
+    ? probabilityOfImprovement(baseOrdered.map(x => x.value), candOrdered.map(x => x.value), first.spec.direction)
+    : null;
+  const permPValue = compatibility !== 'not_directly_comparable' && paired && n >= 2
+    ? pairedPermutationPValue(baseOrdered.map(x => x.value), candOrdered.map(x => x.value), rngSeed)
+    : null;
 
   let bootstrapCi: StatisticalComparison['bootstrap_ci'] = null;
   let ciOmittedReason: string | null = null;
@@ -292,6 +341,8 @@ export function compareRunsStatistical(
     baseline_mean: baselineMean,
     candidate_mean: candidateMean,
     delta,
+    probability_of_improvement: probImprove,
+    paired_permutation_p_value: permPValue,
     bootstrap_ci: bootstrapCi,
     ci_omitted_reason: ciOmittedReason,
     tie_breaker_diff: tieBreakerDiff,

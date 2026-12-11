@@ -16,6 +16,31 @@ export type StudyNextAction =
   | 'budget_exhausted'
   | 'study_inactive';
 
+export interface ParetoEntry {
+  run_id: string;
+  name: string;
+  metric: string;
+  value: number;
+  wall_time_sec: number | null;
+  diff_lines: number | null;
+}
+
+export interface SearchGuidance {
+  stagnation_count: number;
+  pareto_frontier: ParetoEntry[];
+  dead_branches: { parent_run_id: string; failed_or_regressed_children: number }[];
+  recent_sibling_attempts: {
+    run_id: string;
+    name: string;
+    status: Run['status'];
+    final_value: number | null;
+    delta_vs_parent: number | null;
+    diff_lines: number | null;
+  }[];
+  eval_peeks_warning: string | null;
+  duplicate_digest_warning: string | null;
+}
+
 export interface StudyStatePacket {
   schema_version: 1;
   iteration: number;
@@ -66,8 +91,11 @@ export interface StudyStatePacket {
     diagnostics: RunDiagnostics | null;
     diff_excerpt: string | null;
   } | null;
+  total_runs_in_study: number;
+  runs_tree_truncated: boolean;
   runs_tree: RunTreeNode[];
   promotable_candidates: PromotableCandidate[];
+  search_guidance: SearchGuidance;
   eval_peeks: EvalPeek[];
   research_summary: string | null;
   prompt: string;
@@ -106,6 +134,61 @@ function readBoundedErrorExcerpt(store: Store, run: Run, maxBytes: number): stri
     if (tail.text.trim()) return tail.text.trim();
   }
   return null;
+}
+
+function computeParetoFrontier(
+  entries: { run: Run; val: number; wallSec: number | null; diffLines: number | null }[],
+  direction: 'maximize' | 'minimize',
+  maxItems = 5,
+): ParetoEntry[] {
+  const frontier: typeof entries = [];
+  for (const a of entries) {
+    let dominated = false;
+    for (const b of entries) {
+      if (a.run.id === b.run.id) continue;
+      const bBetterMetric = direction === 'maximize' ? b.val >= a.val : b.val <= a.val;
+      const bStrictlyBetterMetric = direction === 'maximize' ? b.val > a.val : b.val < a.val;
+      const bFast = b.wallSec !== null && a.wallSec !== null ? b.wallSec <= a.wallSec : true;
+      const bStrictlyFast = b.wallSec !== null && a.wallSec !== null ? b.wallSec < a.wallSec : false;
+      const bSimple = b.diffLines !== null && a.diffLines !== null ? b.diffLines <= a.diffLines : true;
+      const bStrictlySimple = b.diffLines !== null && a.diffLines !== null ? b.diffLines < a.diffLines : false;
+      if (bBetterMetric && bFast && bSimple && (bStrictlyBetterMetric || bStrictlyFast || bStrictlySimple)) {
+        dominated = true;
+        break;
+      }
+    }
+    if (!dominated) frontier.push(a);
+  }
+  frontier.sort((a, b) => (direction === 'maximize' ? b.val - a.val : a.val - b.val));
+  return frontier.slice(0, maxItems).map(e => ({
+    run_id: e.run.id,
+    name: e.run.spec.name,
+    metric: e.run.spec.metric,
+    value: e.val,
+    wall_time_sec: e.wallSec,
+    diff_lines: e.diffLines,
+  }));
+}
+
+function windowRunTree(roots: RunTreeNode[], keepIds: Set<string>, maxTotalNodes = 24): { nodes: RunTreeNode[]; truncated: boolean } {
+  let totalCount = 0;
+  const countAll = (list: RunTreeNode[]) => {
+    for (const n of list) { totalCount++; countAll(n.children); }
+  };
+  countAll(roots);
+  if (totalCount <= maxTotalNodes) return { nodes: roots, truncated: false };
+
+  const filterTree = (list: RunTreeNode[]): RunTreeNode[] => {
+    const out: RunTreeNode[] = [];
+    for (const node of list) {
+      const keptChildren = filterTree(node.children);
+      if (keepIds.has(node.id) || keptChildren.length > 0) {
+        out.push({ ...node, children: keptChildren });
+      }
+    }
+    return out;
+  };
+  return { nodes: filterTree(roots), truncated: true };
 }
 
 function renderBoundedRunTree(nodes: RunTreeNode[], maxLines = 30, maxChars = 2400): string {
@@ -177,8 +260,24 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
   if (packet.eval_peeks.length > 0) {
     lines.push(`Eval peeks: ${packet.eval_peeks.map(p => `${p.dataset_version}/${p.split_role}=${p.peek_count}`).join(', ')}`);
   }
+  const sg = packet.search_guidance;
+  if (sg.eval_peeks_warning) lines.push(`EVAL PEEK WARNING: ${sg.eval_peeks_warning}`);
+  if (sg.duplicate_digest_warning) lines.push(`DUPLICATE WARNING: ${sg.duplicate_digest_warning}`);
+  if (sg.stagnation_count >= 3) {
+    lines.push(`SEARCH DIVERSITY ALERT: ${sg.stagnation_count} consecutive runs without beating current best — switch hypothesis class or backtrack to a Pareto node instead of tiny local grid steps.`);
+  }
+  if (sg.pareto_frontier.length > 1) {
+    lines.push(`Pareto frontier (metric/speed/simplicity): ${sg.pareto_frontier.map(p => `${p.run_id}(${p.name}: ${p.metric}=${p.value}${p.wall_time_sec !== null ? `, ${p.wall_time_sec}s` : ''}${p.diff_lines !== null ? `, Δ${p.diff_lines}L` : ''})`).join(' | ')}`);
+  }
+  if (sg.dead_branches.length > 0) {
+    lines.push(`Dead branches (avoid repeating): ${sg.dead_branches.map(d => `${d.parent_run_id} (${d.failed_or_regressed_children} failed/regressed)`).join(', ')}`);
+  }
+  if (sg.recent_sibling_attempts.length > 0) {
+    lines.push(`Recent sibling attempts: ${sg.recent_sibling_attempts.map(s => `${s.run_id}(${s.name} ${s.status} val=${s.final_value ?? 'n/a'}${s.delta_vs_parent !== null ? ` Δ=${s.delta_vs_parent >= 0 ? '+' : ''}${Math.round(s.delta_vs_parent * 1e6) / 1e6}` : ''})`).join(' | ')}`);
+  }
   if (packet.runs_tree.length > 0) {
-    lines.push('', '## runs_tree', renderBoundedRunTree(packet.runs_tree));
+    const hdr = packet.runs_tree_truncated ? `## runs_tree (windowed from ${packet.total_runs_in_study} total runs)` : '## runs_tree';
+    lines.push('', hdr, renderBoundedRunTree(packet.runs_tree));
   }
   if (packet.latest_run?.diagnostics) {
     const d = packet.latest_run.diagnostics;
@@ -198,6 +297,7 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
         peak_vram_mib: d.peak_vram_mib,
         mean_gpu_util_pct: d.mean_gpu_util_pct,
         watchdog_trigger: d.watchdog_trigger,
+        ...(d.error_slices?.worst_slices?.length ? { worst_error_slices: d.error_slices.worst_slices } : {}),
         flags: d.flags,
       }),
     );
@@ -236,7 +336,7 @@ export function buildStudyStatePacket(
   const maxDiffBytes = options.maxDiffBytes ?? 4000;
   const maxSummaryBytes = options.maxSummaryBytes ?? 4000;
 
-  const studyRuns = store.list<Run>('runs').filter(r => r.study_id === studyId);
+  const studyRuns = store.runsForStudy(studyId);
   const activeRunIds = studyRuns.filter(r => r.status === 'active').map(r => r.id);
   const usage = studyBudgetUsage(store, studyId);
 
@@ -318,6 +418,110 @@ export function buildStudyStatePacket(
     diff_excerpt: readBoundedDiff(store, latest, maxDiffBytes),
   } : null;
 
+  const fullTree = buildRunTree(store, studyId);
+  const runById = new Map(studyRuns.map(r => [r.id, r]));
+  const evalPeeks = store.listEvalPeeks();
+
+  // Compute branch-aware quality-diversity search guidance (zero LLM calls).
+  const targetMetric = bestRun?.metric ?? study.config?.metric ?? latest?.spec.metric ?? null;
+  const targetDir: 'maximize' | 'minimize' = study.config?.direction ?? latest?.spec.direction ?? 'minimize';
+  const epochChrono = studyRuns.filter(r => (r.protocol_epoch ?? 1) === currentEpoch && r.status !== 'proposed' && r.status !== 'approved' && r.status !== 'active');
+  let bestSoFar: number | null = null;
+  let stagnationCount = 0;
+  for (const r of epochChrono) {
+    const val = r.status === 'completed' && (!targetMetric || r.spec.metric === targetMetric) ? finalPrimaryMetric(store, r) : null;
+    if (val !== null) {
+      const improved = bestSoFar === null || (targetDir === 'maximize' ? val > bestSoFar : val < bestSoFar);
+      if (improved) {
+        bestSoFar = val;
+        stagnationCount = 0;
+      } else {
+        stagnationCount += 1;
+      }
+    } else {
+      stagnationCount += 1;
+    }
+  }
+
+  const paretoInputs = epochCompletedAll
+    .filter(x => !targetMetric || x.run.spec.metric === targetMetric)
+    .map(x => ({
+      run: x.run,
+      val: x.val,
+      wallSec: x.run.diagnostics?.wall_time_sec ?? x.run.summary_metrics?.wall_time_sec ?? null,
+      diffLines: x.run.diff_stats ? x.run.diff_stats.lines_added + x.run.diff_stats.lines_removed : null,
+    }));
+  const paretoFrontier = computeParetoFrontier(paretoInputs, targetDir, 5);
+
+  const failedByParent = new Map<string, number>();
+  for (const r of epochChrono) {
+    if (!r.parent_run_id) continue;
+    const parent = runById.get(r.parent_run_id);
+    const val = finalPrimaryMetric(store, r);
+    const parentVal = parent ? finalPrimaryMetric(store, parent) : null;
+    const regressed = r.status !== 'completed' || (val !== null && parentVal !== null && (targetDir === 'maximize' ? val <= parentVal : val >= parentVal));
+    if (regressed) failedByParent.set(r.parent_run_id, (failedByParent.get(r.parent_run_id) ?? 0) + 1);
+  }
+  const deadBranches = [...failedByParent.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([parent_run_id, failed_or_regressed_children]) => ({ parent_run_id, failed_or_regressed_children }));
+
+  const siblingAnchor = study.root_run_id ?? latest?.parent_run_id ?? null;
+  const recentSiblingAttempts = siblingAnchor
+    ? epochChrono
+        .filter(r => r.parent_run_id === siblingAnchor)
+        .slice(-3)
+        .map(r => {
+          const val = finalPrimaryMetric(store, r);
+          const p = runById.get(siblingAnchor);
+          const pVal = p ? finalPrimaryMetric(store, p) : null;
+          return {
+            run_id: r.id,
+            name: r.spec.name,
+            status: r.status,
+            final_value: val,
+            delta_vs_parent: val !== null && pVal !== null ? Math.round((val - pVal) * 1e6) / 1e6 : null,
+            diff_lines: r.diff_stats ? r.diff_stats.lines_added + r.diff_stats.lines_removed : null,
+          };
+        })
+    : [];
+
+  const warnPeeks = study.config?.warn_eval_peeks ?? 30;
+  const hotPeek = evalPeeks.find(p => p.peek_count >= warnPeeks);
+  const evalPeeksWarning = hotPeek
+    ? `Split ${hotPeek.dataset_version}/${hotPeek.split_role} has been evaluated ${hotPeek.peek_count} times (threshold ${warnPeeks}); verify generalization on a clean holdout split before finalizing.`
+    : null;
+
+  let duplicateDigestWarning: string | null = null;
+  if (latest?.provenance?.source_digest) {
+    const priorDup = studyRuns.find(r =>
+      r.id !== latest.id &&
+      (r.protocol_epoch ?? 1) === (latest.protocol_epoch ?? 1) &&
+      r.provenance?.source_digest === latest.provenance!.source_digest &&
+      (r.spec.seed ?? null) === (latest.spec.seed ?? null),
+    );
+    if (priorDup) {
+      duplicateDigestWarning = `Latest run ${latest.id} duplicated code digest and seed (${latest.spec.seed ?? 'none'}) of earlier run ${priorDup.id}.`;
+    }
+  }
+
+  // Window runs_tree for studies with >24 runs so packet stays bounded at 100+ runs.
+  const keepIds = new Set<string>();
+  const addAncestry = (runId: string | null | undefined) => {
+    let cur = runId ?? null;
+    while (cur && !keepIds.has(cur)) {
+      keepIds.add(cur);
+      cur = runById.get(cur)?.parent_run_id ?? null;
+    }
+  };
+  addAncestry(study.root_run_id);
+  addAncestry(bestRun?.id);
+  for (const p of paretoFrontier) addAncestry(p.run_id);
+  for (const r of studyRuns.slice(-8)) addAncestry(r.id);
+  const windowed = windowRunTree(fullTree, keepIds, 24);
+
   const basePacket: Omit<StudyStatePacket, 'prompt'> = {
     schema_version: 1,
     iteration: usage.runs_used + 1,
@@ -338,9 +542,19 @@ export function buildStudyStatePacket(
     active_run_ids: activeRunIds,
     best_run: bestRun,
     latest_run: latestRun,
-    runs_tree: buildRunTree(store, studyId),
+    total_runs_in_study: studyRuns.length,
+    runs_tree_truncated: windowed.truncated,
+    runs_tree: windowed.nodes,
     promotable_candidates: findPromotableCandidates(store, studyId),
-    eval_peeks: store.listEvalPeeks(),
+    search_guidance: {
+      stagnation_count: stagnationCount,
+      pareto_frontier: paretoFrontier,
+      dead_branches: deadBranches,
+      recent_sibling_attempts: recentSiblingAttempts,
+      eval_peeks_warning: evalPeeksWarning,
+      duplicate_digest_warning: duplicateDigestWarning,
+    },
+    eval_peeks: evalPeeks,
     research_summary: readBoundedResearchSummary(store.root, maxSummaryBytes),
   };
 

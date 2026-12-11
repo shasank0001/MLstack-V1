@@ -970,6 +970,13 @@ export function evaluatePromotionGate(
         const improved = cmp.direction === 'maximize' ? cmp.delta > 0 : cmp.delta < 0;
         if (!improved) {
           reasons.push(`Candidate mean (${cmp.candidate_mean}) did not improve over baseline mean (${cmp.baseline_mean})`);
+        } else if (study.config?.promote_require_ci && cmp.n >= 5 && cmp.bootstrap_ci) {
+          const ciExcludesZero = cmp.direction === 'maximize'
+            ? cmp.bootstrap_ci.lower > 0
+            : cmp.bootstrap_ci.upper < 0;
+          if (!ciExcludesZero) {
+            reasons.push(`Bootstrap 95% CI [${cmp.bootstrap_ci.lower}, ${cmp.bootstrap_ci.upper}] includes 0 (promote_require_ci=true)`);
+          }
         }
       }
     } catch (error) {
