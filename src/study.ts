@@ -299,8 +299,36 @@ export function adoptBaselineRun(store: Store, studyId: string, runId: string): 
   });
 }
 
+export interface StudyApprovalBinding {
+  expectedImmutableDigest?: string;
+  expectedApprovalDigest?: string;
+}
+
+/** Pre-compute immutable & approval digests before prompting a human for study approval (TOCTOU binding). */
+export function prepareStudyApproval(store: Store, studyId: string): {
+  study: Study;
+  immutableDigest: string;
+  approvalDigest: string;
+  prompt: string;
+} {
+  const study = store.study(studyId);
+  if (study.mode !== 'autonomous' || !study.config || !study.base_ref) {
+    throw new Error('Only autonomous studies support study-level approval');
+  }
+  if (study.status === 'paused_awaiting_approval') {
+    throw new Error('Study is paused awaiting unlock approval; resolve unlock first');
+  }
+  if (!gitRefExists(store.root, study.base_ref)) {
+    throw new Error(`Study base ref is missing: ${study.base_ref}`);
+  }
+  const immutableDigest = computeImmutableDigestFromRef(store.root, study.base_ref, study.config.immutable_paths);
+  const approvalDigest = studyApprovalDigest({ ...study, config: { ...study.config, immutable_digest: immutableDigest } });
+  const prompt = `Approve autonomous study ${studyId} (${study.title})?\nCommand: ${JSON.stringify(study.config.command_template)}\nImmutable: ${JSON.stringify(study.config.immutable_paths)} (sha256: ${immutableDigest})\nMutable: ${JSON.stringify(study.config.mutable_paths)}\nCaps: max_runs=${study.config.max_runs}, max_wall=${study.config.max_wall_time_sec}s, max_total=${study.config.max_total_wall_time_sec}s`;
+  return { study, immutableDigest, approvalDigest, prompt };
+}
+
 /** Study-level approval for autonomous study mode (binds template, locks, caps, base_ref, epoch). */
-export function approveAutonomousStudy(store: Store, studyId: string): Study {
+export function approveAutonomousStudy(store: Store, studyId: string, expected?: StudyApprovalBinding): Study {
   return store.transaction(() => {
     const study = store.study(studyId);
     if (study.mode !== 'autonomous' || !study.config || !study.base_ref) {
@@ -312,9 +340,17 @@ export function approveAutonomousStudy(store: Store, studyId: string): Study {
     if (!gitRefExists(store.root, study.base_ref)) {
       throw new Error(`Study base ref is missing: ${study.base_ref}`);
     }
-    study.config.immutable_digest = computeImmutableDigestFromRef(store.root, study.base_ref, study.config.immutable_paths);
+    const actualImmutableDigest = computeImmutableDigestFromRef(store.root, study.base_ref, study.config.immutable_paths);
+    if (expected?.expectedImmutableDigest && actualImmutableDigest !== expected.expectedImmutableDigest) {
+      throw new Error('Immutable files changed while study approval was pending. Review and approve again.');
+    }
+    study.config.immutable_digest = actualImmutableDigest;
+    const actualApprovalDigest = studyApprovalDigest(study);
+    if (expected?.expectedApprovalDigest && actualApprovalDigest !== expected.expectedApprovalDigest) {
+      throw new Error('Study configuration changed while approval was pending. Review and approve again.');
+    }
     study.config.approved_at = now();
-    study.config.approval_digest = studyApprovalDigest(study);
+    study.config.approval_digest = actualApprovalDigest;
     store.put('studies', study);
     store.event('study.approved', study.id, {
       approval_digest: study.config.approval_digest,
@@ -689,13 +725,18 @@ export function proposeStudyUnlock(
   });
 }
 
+export interface UnlockApprovalBinding {
+  expectedUnlockId?: string;
+  expectedPatchSha256?: string;
+}
+
 /**
  * Escape hatch step 2: human approves the pending unlock patch.
  * Applies patch to study.base_ref (with rollback on error), bumps protocol_epoch & immutable_digest,
  * and marks pre-fix vs post-fix runs not_directly_comparable.
  * Never resets eval_peeks!
  */
-export function approveStudyUnlock(store: Store, studyId: string): {
+export function approveStudyUnlock(store: Store, studyId: string, expected?: UnlockApprovalBinding): {
   study: Study;
   old_epoch: number;
   new_epoch: number;
@@ -710,6 +751,12 @@ export function approveStudyUnlock(store: Store, studyId: string): {
     throw new Error('Study has no pending unlock proposal to approve');
   }
   const proposal = study.pending_unlock;
+  if (expected?.expectedUnlockId && proposal.id !== expected.expectedUnlockId) {
+    throw new Error('Pending unlock proposal changed while approval was pending. Review and approve again.');
+  }
+  if (expected?.expectedPatchSha256 && proposal.patch_sha256 !== expected.expectedPatchSha256) {
+    throw new Error('Pending unlock patch changed while approval was pending. Review and approve again.');
+  }
   const storedPatch = resolve(store.root, proposal.patch_path);
   if (!existsSync(storedPatch)) throw new Error('Stored unlock patch file is missing');
   const patchBytes = readFileSync(storedPatch);
@@ -772,7 +819,13 @@ export function approveStudyUnlock(store: Store, studyId: string): {
 
     const updated = store.transaction(() => {
       const current = store.study(studyId);
-      if (current.status !== 'paused_awaiting_approval' || current.pending_unlock?.id !== proposal.id) {
+      if (
+        current.status !== 'paused_awaiting_approval' ||
+        current.pending_unlock?.id !== proposal.id ||
+        current.pending_unlock?.patch_sha256 !== proposal.patch_sha256 ||
+        (expected?.expectedUnlockId && current.pending_unlock?.id !== expected.expectedUnlockId) ||
+        (expected?.expectedPatchSha256 && current.pending_unlock?.patch_sha256 !== expected.expectedPatchSha256)
+      ) {
         throw new Error('Pending unlock state changed concurrently before approval commit');
       }
       current.protocol_epoch = newEpoch;

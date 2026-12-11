@@ -9,7 +9,7 @@ import { stdin, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { Store } from './src/store.js';
 import { createStudy, propose, compare, ingest, runDirectory } from './src/core.js';
-import { approveAutonomousStudy, approveStudyUnlock, rejectStudyUnlock } from './src/study.js';
+import { approveAutonomousStudy, approveStudyUnlock, prepareStudyApproval, rejectStudyUnlock } from './src/study.js';
 import { buildStudyStatePacket, formatUnlockReviewPrompt, runAutonomousStudyLoop } from './src/study-driver.js';
 import { buildRunTree } from './src/compare.js';
 import { launch, reconcile, stopManagedRun } from './src/supervisor.js';
@@ -104,10 +104,18 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
     case 'studies': print(store.list<Study>('studies')); return;
     case 'study-approve': {
       const studyId = key();
-      const target = store.study(studyId);
-      const message = `Approve autonomous study ${studyId} (${target.title})?\nCommand: ${JSON.stringify(target.config?.command_template ?? [])}\nImmutable: ${JSON.stringify(target.config?.immutable_paths ?? [])}\nMutable: ${JSON.stringify(target.config?.mutable_paths ?? [])}\nCaps: max_runs=${target.config?.max_runs}, max_wall=${target.config?.max_wall_time_sec}s, max_total=${target.config?.max_total_wall_time_sec}s`;
-      if (await approval(message)) print({ status: 'approved', study: approveAutonomousStudy(store, studyId) });
-      else print({ status: 'declined', study_id: studyId });
+      const prepared = prepareStudyApproval(store, studyId);
+      if (await approval(prepared.prompt)) {
+        print({
+          status: 'approved',
+          study: approveAutonomousStudy(store, studyId, {
+            expectedImmutableDigest: prepared.immutableDigest,
+            expectedApprovalDigest: prepared.approvalDigest,
+          }),
+        });
+      } else {
+        print({ status: 'declined', study_id: studyId });
+      }
       return;
     }
     case 'study-unlock': {
@@ -118,8 +126,13 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
       }
       const target = store.study(studyId);
       const message = formatUnlockReviewPrompt(store, target);
-      if (await approval(message)) print(approveStudyUnlock(store, studyId));
-      else print({ status: 'declined', study_id: studyId });
+      const expectedUnlockId = target.pending_unlock!.id;
+      const expectedPatchSha256 = target.pending_unlock!.patch_sha256;
+      if (await approval(message)) {
+        print(approveStudyUnlock(store, studyId, { expectedUnlockId, expectedPatchSha256 }));
+      } else {
+        print({ status: 'declined', study_id: studyId });
+      }
       return;
     }
     case 'study-step': print(buildStudyStatePacket(store, key())); return;

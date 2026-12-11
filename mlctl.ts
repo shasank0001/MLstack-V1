@@ -10,13 +10,14 @@ import { stdin, stdout } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Store } from './src/store.js';
-import { approve, createStudy, metricPoints, propose, readLiveMetrics, runDirectory } from './src/core.js';
+import { approveWithConfirmation, createStudy, metricPoints, propose, readLiveMetrics, runDirectory } from './src/core.js';
 import {
   adoptBaselineRun,
   approveAutonomousStudy,
   approveStudyUnlock,
   createAutonomousStudy,
   prepareAutonomousRun,
+  prepareStudyApproval,
   promoteCandidate,
   proposeStudyUnlock,
   rejectStudyUnlock,
@@ -65,7 +66,7 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl compare <baseline_id> <candidate_id> [--aggregation final|best|mean] [--seed <int>]
   mlctl compare --baseline <id1,id2,...> --candidate <id3,id4,...> [--aggregation final|best|mean] [--seed <int>]
   mlctl logs <run_id> [--tail <bytes>]
-  mlctl cancel <run_id> [--orphan]
+  mlctl cancel <run_id> [--orphan] [--yes]          (--orphan requires human TTY confirmation)
   mlctl events [--limit <n>] [--since <seq>] [--aggregate <id>] [--type <type>]
 `;
 }
@@ -257,13 +258,17 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
           }
           case 'approve': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
-            const target = store.study(studyId);
-            await requireHumanApproval(
-              `Approve autonomous study ${studyId} (${target.title})?\nCommand: ${JSON.stringify(target.config?.command_template ?? [])}\nImmutable: ${JSON.stringify(target.config?.immutable_paths ?? [])}\nMutable: ${JSON.stringify(target.config?.mutable_paths ?? [])}\nCaps: max_runs=${target.config?.max_runs}, max_wall=${target.config?.max_wall_time_sec}s, max_total=${target.config?.max_total_wall_time_sec}s`,
-              values.yes,
-              options.confirm,
-            );
-            return { code: 0, output: { study: approveAutonomousStudy(store, studyId) } };
+            const prepared = prepareStudyApproval(store, studyId);
+            await requireHumanApproval(prepared.prompt, values.yes, options.confirm);
+            return {
+              code: 0,
+              output: {
+                study: approveAutonomousStudy(store, studyId, {
+                  expectedImmutableDigest: prepared.immutableDigest,
+                  expectedApprovalDigest: prepared.approvalDigest,
+                }),
+              },
+            };
           }
           case 'adopt-baseline': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
@@ -280,12 +285,22 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
           case 'approve-unlock': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
             const target = store.study(studyId);
+            if (target.status !== 'paused_awaiting_approval' || !target.pending_unlock) {
+              throw new Error('Study has no pending unlock proposal to approve');
+            }
+            const proposal = target.pending_unlock;
             await requireHumanApproval(
-              `Approve unlock for study ${studyId} (epoch ${(target.protocol_epoch ?? 1)} -> ${(target.protocol_epoch ?? 1) + 1})?\nReason: ${target.pending_unlock?.reason ?? 'none'}\nPatch: ${target.pending_unlock?.patch_path ?? 'none'} (sha256: ${target.pending_unlock?.patch_sha256 ?? 'none'})`,
+              `Approve unlock for study ${studyId} (epoch ${(target.protocol_epoch ?? 1)} -> ${(target.protocol_epoch ?? 1) + 1})?\nReason: ${proposal.reason}\nPatch: ${proposal.patch_path} (sha256: ${proposal.patch_sha256})`,
               values.yes,
               options.confirm,
             );
-            return { code: 0, output: approveStudyUnlock(store, studyId) };
+            return {
+              code: 0,
+              output: approveStudyUnlock(store, studyId, {
+                expectedUnlockId: proposal.id,
+                expectedPatchSha256: proposal.patch_sha256,
+              }),
+            };
           }
           case 'reject-unlock': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
@@ -341,13 +356,17 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
           }
           case 'approve': {
             const runId = required(arg3 ?? values.run, '<run_id>');
-            const target = store.run(runId);
-            await requireHumanApproval(
-              `Approve run ${runId} (${target.spec.name})?\nCommand: ${JSON.stringify(target.spec.command)}\nTimeout: ${target.spec.timeout_seconds}s`,
-              values.yes,
-              options.confirm,
-            );
-            return { code: 0, output: { run: approve(store, runId) } };
+            const approved = await approveWithConfirmation(store, runId, async message => {
+              try {
+                await requireHumanApproval(message, values.yes, options.confirm);
+                return true;
+              } catch (error) {
+                if (error instanceof Error && error.message === 'Human approval declined') return false;
+                throw error;
+              }
+            });
+            if (!approved) throw new Error('Human approval declined');
+            return { code: 0, output: { run: store.run(runId) } };
           }
           case 'launch': {
             const runId = required(arg3 ?? values.run, '<run_id>');
@@ -478,7 +497,16 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
 
       case 'cancel': {
         const runId = required(sub ?? values.run, '<run_id>');
-        const job = values.orphan ? await stopManagedRun(store, runId) : requestCancellation(store, runId);
+        if (values.orphan) {
+          await requireHumanApproval(
+            `Stop orphaned managed process group for run ${runId}? Original exit code and termination signal will remain unknown.`,
+            values.yes,
+            options.confirm,
+          );
+          const job = await stopManagedRun(store, runId);
+          return { code: 0, output: { job } };
+        }
+        const job = requestCancellation(store, runId);
         return { code: 0, output: { job } };
       }
 

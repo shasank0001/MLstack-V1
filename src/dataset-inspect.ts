@@ -44,7 +44,7 @@ function pythonForInspect(): string {
  * Compute fast cache fingerprint: `realpath + size_bytes + mtime_ns + head 64 KB + tail 64 KB`.
  * O(1) disk I/O even on multi-GB datasets.
  */
-export function computeDatasetCacheKey(filePath: string, labelColumn?: string | null): {
+export function computeDatasetCacheKey(filePath: string, labelColumn?: string | null, maxColumns?: number | null): {
   realPath: string;
   sizeBytes: number;
   mtimeNs: string;
@@ -76,7 +76,7 @@ export function computeDatasetCacheKey(filePath: string, labelColumn?: string | 
     closeSync(fd);
   }
 
-  const cacheKey = sha256(JSON.stringify([realPath, sizeBytes, mtimeNs, headHash, tailHash, labelColumn ?? null]));
+  const cacheKey = sha256(JSON.stringify([realPath, sizeBytes, mtimeNs, headHash, tailHash, labelColumn ?? null, maxColumns ?? 16]));
   return { realPath, sizeBytes, mtimeNs, cacheKey };
 }
 
@@ -103,7 +103,14 @@ export function inspectDataset(targetPath: string, options: InspectDatasetOption
     throw new Error('Cannot inspect internal .mlstack state files');
   }
 
-  const { realPath, cacheKey } = computeDatasetCacheKey(resolvedInput, options.labelColumn);
+  const { realPath, cacheKey } = computeDatasetCacheKey(resolvedInput, options.labelColumn, options.maxColumns);
+  if (existsSync(mlstackDir)) {
+    const realMlstackDir = realpathSync(mlstackDir);
+    const relRealToMlstack = relative(realMlstackDir, realPath);
+    if (relRealToMlstack === '' || (!relRealToMlstack.startsWith(`..${sep}`) && relRealToMlstack !== '..')) {
+      throw new Error('Cannot inspect internal .mlstack state files');
+    }
+  }
   const cacheDir = join(mlstackDir, 'cache', 'inspect');
   const cacheFile = join(cacheDir, `${cacheKey}.json`);
   const canUseCache = !options.noCache && existsSync(mlstackDir) && !lstatSync(mlstackDir).isSymbolicLink();

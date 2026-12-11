@@ -4,7 +4,10 @@ import { captureRunArtifacts, selectedArtifactPath } from './artifacts.js';
 import { Store, id, now } from './store.js';
 import { saveEvidence, readEvidence } from './evidence.js';
 import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
-import type { Study, Run, MetricPoint, MetricsDocument, SplitRole } from './types.js';
+import type { Study, Run, RunSpec, MetricPoint, MetricsDocument, SplitRole } from './types.js';
+
+export interface ApprovalRequest { kind: 'run' | 'stop' | 'command'; run_id?: string; spec?: RunSpec; command?: string; timeout?: number; }
+export type Confirm = (message: string, request?: ApprovalRequest) => Promise<boolean>;
 
 export function inferSplitRole(split: string | null, explicit?: SplitRole): SplitRole {
   if (explicit) return explicit;
@@ -40,16 +43,30 @@ export function propose(store: Store, studyId: string, input: unknown): Run {
   store.transaction(() => { store.put('runs', run); store.event('run.proposed', run.id, run); });
   return run;
 }
-export function approve(store: Store, runId: string): Run {
+export function approve(store: Store, runId: string, expectedDigest?: string): Run {
   return store.transaction(() => {
     const run = store.run(runId);
     if (run.kind !== 'managed' || !['proposed', 'approved'].includes(run.status) || store.jobFor(runId)) throw new Error('Only unlaunched managed runs can be approved');
     run.provenance = provenance(store.root, run.spec);
-    run.approval_digest = executionDigest(run.spec, run.provenance);
+    const digest = executionDigest(run.spec, run.provenance);
+    if (expectedDigest && digest !== expectedDigest) {
+      throw new Error('Source changed while approval was pending. Review and approve again.');
+    }
+    run.approval_digest = digest;
     run.approved_at = now(); run.status = 'approved';
     store.put('runs', run); store.event('run.approved', run.id, { digest: run.approval_digest, author: 'user' });
     return run;
   });
+}
+export async function approveWithConfirmation(store: Store, runId: string, confirm: Confirm): Promise<boolean> {
+  const run = store.run(runId);
+  if (run.kind !== 'managed' || !['proposed', 'approved'].includes(run.status) || store.jobFor(runId)) throw new Error('Only unlaunched managed runs can be approved');
+  const source = provenance(store.root, run.spec);
+  const digest = executionDigest(run.spec, source);
+  const accepted = await confirm(`Approve run ${runId}?\n${JSON.stringify(run.spec, null, 2)}\nSource digest: ${source.source_digest}\nWorking directory: ${store.root}\n`, { kind: 'run', run_id: runId, spec: run.spec });
+  if (!accepted) { store.transaction(() => store.event('run.declined', runId, { author: 'user' })); return false; }
+  approve(store, runId, digest);
+  return true;
 }
 export function assertApproval(store: Store, run: Run): void {
   if (!run.approval_digest || !run.provenance || !run.approved_at) throw new Error('Explicit approval is required before launch');

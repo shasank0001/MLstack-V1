@@ -9,7 +9,8 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { Type, type TSchema } from 'typebox';
 import { Store } from './store.js';
-import { createStudy, propose, approve } from './core.js';
+import { createStudy, propose, approveWithConfirmation, type ApprovalRequest, type Confirm } from './core.js';
+export { approveWithConfirmation, type ApprovalRequest, type Confirm } from './core.js';
 import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, prepareAutonomousRun } from './study.js';
 import { inspectRuns } from './inspection.js';
 import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
@@ -19,8 +20,6 @@ import type { Run, RunSpec, Study } from './types.js';
 import { getContextMemory, type ContextMemory } from './memory.js';
 import { researchIndex } from './research.js';
 
-export interface ApprovalRequest { kind: 'run' | 'stop' | 'command'; run_id?: string; spec?: RunSpec; command?: string; timeout?: number; }
-export type Confirm = (message: string, request?: ApprovalRequest) => Promise<boolean>;
 export const bundledSkillDirectory = fileURLToPath(new URL('../../skills/ml-research/', import.meta.url));
 export const bundledSkillPath = join(bundledSkillDirectory, 'SKILL.md');
 /** Narrow read exception for the installed, reviewed skill and its named Markdown playbooks. */
@@ -47,17 +46,6 @@ export function resolveBundledSkillRead(file: string, directory?: string): strin
     } catch { return undefined; }
   }
   return undefined;
-}
-
-export async function approveWithConfirmation(store: Store, runId: string, confirm: Confirm): Promise<boolean> {
-  const run = store.run(runId);
-  if (run.kind !== 'managed' || !['proposed', 'approved'].includes(run.status) || store.jobFor(runId)) throw new Error('Only unlaunched managed runs can be approved');
-  const source = provenance(store.root, run.spec);
-  const digest = executionDigest(run.spec, source);
-  const accepted = await confirm(`Approve run ${runId}?\n${JSON.stringify(run.spec, null, 2)}\nSource digest: ${source.source_digest}\nWorking directory: ${store.root}\n`, { kind: 'run', run_id: runId, spec: run.spec });
-  if (!accepted) { store.transaction(() => store.event('run.declined', runId, { author: 'user' })); return false; }
-  if (digest !== executionDigest(store.run(runId).spec, provenance(store.root, run.spec))) throw new Error('Source changed while approval was pending. Review and approve again.');
-  approve(store, runId); return true;
 }
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }], details: {} });
 const specSchema = Type.Object({
