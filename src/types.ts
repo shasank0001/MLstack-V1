@@ -82,6 +82,7 @@ export interface AutonomousStudyConfig {
   promote_after_seeds?: number;
   keep_top_k?: number;
   auto_prune?: boolean;
+  auto_promote?: boolean;
   watchdogs?: WatchdogConfig;
   approved_at: string | null;
   approval_digest: string | null;

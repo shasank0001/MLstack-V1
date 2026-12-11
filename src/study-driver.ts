@@ -3,7 +3,7 @@ import { join, resolve, sep } from 'node:path';
 import { Store } from './store.js';
 import { metricPoints, runDirectory } from './core.js';
 import { buildRunTree, type RunTreeNode } from './compare.js';
-import { studyBudgetUsage } from './study.js';
+import { findPromotableCandidates, studyBudgetUsage, type PromotableCandidate } from './study.js';
 import { readTail } from './evidence.js';
 import { projectPath } from './provenance.js';
 import type { EvalPeek, Run, RunDiagnostics, Study } from './types.js';
@@ -64,6 +64,7 @@ export interface StudyStatePacket {
     diff_excerpt: string | null;
   } | null;
   runs_tree: RunTreeNode[];
+  promotable_candidates: PromotableCandidate[];
   eval_peeks: EvalPeek[];
   research_summary: string | null;
   prompt: string;
@@ -113,16 +114,23 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
   }
   if (packet.best_run) {
     lines.push(`Current best (epoch ${packet.best_run.protocol_epoch}): ${packet.best_run.id} (${packet.best_run.name}) ${packet.best_run.metric}=${packet.best_run.value}`);
-    if (
-      packet.locks_and_budget &&
-      packet.locks_and_budget.promote_after_seeds > 1 &&
-      packet.best_run.id !== packet.study.root_run_id &&
-      packet.locks_and_budget.runs_remaining <= packet.locks_and_budget.promote_after_seeds - 1
-    ) {
-      lines.push(
-        `PROMOTION PRIORITY: Best run ${packet.best_run.id} is not yet promoted and only ${packet.locks_and_budget.runs_remaining} run(s) remain (promote_after_seeds=${packet.locks_and_budget.promote_after_seeds}). Reserve remaining slot(s) to run distinct seed(s) with identical code and call \`mlctl study promote\`.`,
-      );
-    }
+  }
+  if (packet.promotable_candidates.length > 0) {
+    const top = packet.promotable_candidates[0]!;
+    const deltaStr = top.delta === null ? '' : ` delta=${top.delta >= 0 ? '+' : ''}${top.delta}`;
+    lines.push(
+      `READY TO PROMOTE: ${top.representative_name} (${top.run_ids.join(', ')}) has ${top.observed_distinct_seeds}/${top.required_seeds} confirmed seeds (mean ${top.metric}=${top.mean_value}${deltaStr}). Run \`mlctl study promote ${packet.study.id} --runs ${top.run_ids.join(',')} --json\`.`,
+    );
+  } else if (
+    packet.best_run &&
+    packet.locks_and_budget &&
+    packet.locks_and_budget.promote_after_seeds > 1 &&
+    packet.best_run.id !== packet.study.root_run_id &&
+    packet.locks_and_budget.runs_remaining <= packet.locks_and_budget.promote_after_seeds - 1
+  ) {
+    lines.push(
+      `PROMOTION PRIORITY: Best run ${packet.best_run.id} is not yet promoted and only ${packet.locks_and_budget.runs_remaining} run(s) remain (promote_after_seeds=${packet.locks_and_budget.promote_after_seeds}). Reserve remaining slot(s) to run distinct seed(s) with identical code and call \`mlctl study promote\`.`,
+    );
   }
   if (packet.latest_run) {
     const lr = packet.latest_run;
@@ -256,6 +264,7 @@ export function buildStudyStatePacket(
     best_run: bestRun,
     latest_run: latestRun,
     runs_tree: buildRunTree(store, studyId),
+    promotable_candidates: findPromotableCandidates(store, studyId),
     eval_peeks: store.listEvalPeeks(),
     research_summary: readBoundedResearchSummary(store.root, maxSummaryBytes),
   };

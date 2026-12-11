@@ -1,12 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.js';
 import { ingest, runDirectory } from '../src/core.js';
-import { approveAutonomousStudy, createAutonomousStudy, prepareAutonomousRun, proposeStudyUnlock } from '../src/study.js';
+import {
+  approveAutonomousStudy,
+  createAutonomousStudy,
+  findPromotableCandidates,
+  prepareAutonomousRun,
+  promoteCandidate,
+  proposeStudyUnlock,
+} from '../src/study.js';
+import { launch } from '../src/supervisor.js';
 import { computeAndSaveDiagnostics } from '../src/diagnostics.js';
 import { buildStudyStatePacket } from '../src/study-driver.js';
 import { loadResearcherProfile } from '../src/profile.js';
@@ -176,4 +184,156 @@ test('wakeups.jsonl tailing delivers compact watchdog and run-completion notific
     handlers.get('session_shutdown')?.({}, mockCtx);
     void resolve;
   } finally { f.cleanup(); }
+});
+
+test('promotable_candidates surfaces confirmed multi-seed groups and clears once promoted', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mlstack-promotable-'));
+  try {
+    writeFileSync(join(root, '.gitignore'), '.mlstack/\n');
+    writeFileSync(join(root, 'train.mjs'), 'console.log("baseline");\n');
+    writeFileSync(join(root, 'eval.mjs'), '// locked\n');
+    const git = (args: string[]) => execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@local']);
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+
+    const store = new Store(root);
+    try {
+      const study = createAutonomousStudy(store, {
+        title: 'Multi-seed Surface', hypothesis: 'Confirm 2-seed winner',
+        command_template: [process.execPath, 'train.mjs'],
+        metric: 'val_loss', direction: 'minimize',
+        immutable_paths: ['eval.mjs'], mutable_paths: ['train.mjs'],
+        max_runs: 5, max_wall_time_sec: 30, max_total_wall_time_sec: 120,
+        promote_after_seeds: 2,
+      });
+      approveAutonomousStudy(store, study.id);
+
+      const finishRun = (name: string, seed: number, content: string, valLoss: number) => {
+        const run = prepareAutonomousRun(store, study.id, {
+          name, command: [process.execPath, 'train.mjs'], metric: 'val_loss', direction: 'minimize',
+          protocol: { dataset: 'synth', split: 'val', evaluation: 'loss' }, seed, timeout_seconds: 30,
+        });
+        writeFileSync(join(root, run.worktree_path!, 'train.mjs'), content);
+        // Refresh provenance after edit so source_digest reflects the worktree code
+        const updated = store.run(run.id);
+        updated.provenance = { ...updated.provenance!, source_digest: `digest:${content.trim()}` };
+        updated.status = 'completed';
+        store.put('runs', updated);
+        const dir = runDirectory(store, run.id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'metrics.jsonl'), JSON.stringify({ name: 'val_loss', value: valLoss, step: 1 }) + '\n');
+        ingest(store, run.id);
+        return store.run(run.id);
+      };
+
+      // First run with 1 seed -> not yet promotable (requires 2 seeds)
+      const r1 = finishRun('cand-a-s1', 1, 'console.log("cand-a");\n', 1.40);
+      const p1 = buildStudyStatePacket(store, study.id);
+      assert.equal(p1.promotable_candidates.length, 0);
+
+      // Second distinct seed with identical source_digest -> promotable!
+      const r2 = finishRun('cand-a-s2', 2, 'console.log("cand-a");\n', 1.32);
+      const p2 = buildStudyStatePacket(store, study.id);
+      assert.equal(p2.promotable_candidates.length, 1);
+      const cand = p2.promotable_candidates[0]!;
+      assert.equal(cand.observed_distinct_seeds, 2);
+      assert.equal(cand.required_seeds, 2);
+      assert.equal(cand.representative_run_id, r2.id); // 1.32 < 1.40
+      assert.deepEqual(cand.run_ids, [r2.id, r1.id]);
+      assert.match(p2.prompt, /READY TO PROMOTE:/);
+      assert.match(p2.prompt, new RegExp(`mlctl study promote ${study.id} --runs ${r2.id},${r1.id}`));
+
+      // Promote it -> promotable_candidates clears for that digest
+      promoteCandidate(store, study.id, cand.run_ids);
+      assert.equal(findPromotableCandidates(store, study.id).length, 0);
+      const p3 = buildStudyStatePacket(store, study.id);
+      assert.equal(p3.promotable_candidates.length, 0);
+      assert.equal(p3.study.root_run_id, r2.id);
+    } finally { store.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('auto_promote automatically promotes confirmed multi-seed winner on final budget slot before auto_prune', async () => {
+  const prevPy = process.env.MLSTACK_PYTHON;
+  process.env.MLSTACK_PYTHON = '/nonexistent/mlstack-test-python';
+  const root = mkdtempSync(join(tmpdir(), 'mlstack-autopromote-'));
+  try {
+    writeFileSync(join(root, '.gitignore'), '.mlstack/\n');
+    writeFileSync(join(root, 'eval.mjs'), '// locked\n');
+    writeFileSync(join(root, 'train.mjs'), [
+      'import { writeFileSync } from "node:fs";',
+      'const seed = Number(process.env.MLSTACK_SEED || "1");',
+      'const loss = seed === 2 ? 1.15 : 1.25;',
+      'writeFileSync(process.env.MLSTACK_METRICS_JSONL_PATH, JSON.stringify({ name: "val_loss", value: loss, step: 1 }) + "\\n");',
+    ].join('\n') + '\n');
+    const git = (args: string[]) => execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@local']);
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+
+    const store = new Store(root);
+    try {
+      const study = createAutonomousStudy(store, {
+        title: 'Auto-Promote Final Slot', hypothesis: 'Confirm 2-seed winner on last budget slot',
+        command_template: [process.execPath, 'train.mjs'],
+        metric: 'val_loss', direction: 'minimize',
+        immutable_paths: ['eval.mjs'], mutable_paths: ['train.mjs'],
+        max_runs: 2, max_wall_time_sec: 30, max_total_wall_time_sec: 120,
+        promote_after_seeds: 2,
+        keep_top_k: 1,
+        auto_promote: true,
+        auto_prune: true,
+      });
+      approveAutonomousStudy(store, study.id);
+
+      const waitSettled = async (runId: string) => {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+          const r = store.run(runId);
+          const wakeups = readNewWakeups(store.state, 0).events;
+          if (r.status !== 'active' && r.status !== 'approved' && r.status !== 'proposed' &&
+              wakeups.some(w => w.event === 'run.settled' && w.run_id === runId)) {
+            return r;
+          }
+          await new Promise(res => setTimeout(res, 100));
+        }
+        throw new Error(`Timed out waiting for ${runId}`);
+      };
+
+      const r1 = prepareAutonomousRun(store, study.id, {
+        name: 'winner-s1', command: [process.execPath, 'train.mjs'], metric: 'val_loss', direction: 'minimize',
+        protocol: { dataset: 'synth', split: 'val', evaluation: 'loss' }, seed: 1, timeout_seconds: 30,
+      });
+      launch(store, r1.id);
+      const d1 = await waitSettled(r1.id);
+      assert.equal(d1.status, 'completed');
+      assert.equal(store.study(study.id).root_run_id, null, '1 seed is not yet enough for promote_after_seeds=2');
+
+      // Final budget slot (run 2 of 2) with identical code & distinct seed=2
+      const r2 = prepareAutonomousRun(store, study.id, {
+        name: 'winner-s2', command: [process.execPath, 'train.mjs'], metric: 'val_loss', direction: 'minimize',
+        protocol: { dataset: 'synth', split: 'val', evaluation: 'loss' }, seed: 2, timeout_seconds: 30,
+      });
+      launch(store, r2.id);
+      const d2 = await waitSettled(r2.id);
+      assert.equal(d2.status, 'completed');
+
+      const settledStudy = store.study(study.id);
+      assert.equal(settledStudy.root_run_id, r2.id, 'Best seed (1.15 < 1.25) auto-promoted on final slot');
+      assert.deepEqual(settledStudy.baseline_run_ids, [r2.id, r1.id]);
+      assert.equal(existsSync(join(root, r2.worktree_path!)), true, 'Promoted root worktree preserved by auto_prune');
+      const packet = buildStudyStatePacket(store, study.id);
+      assert.equal(packet.next_action, 'budget_exhausted');
+      assert.equal(packet.promotable_candidates.length, 0);
+    } finally { store.close(); }
+  } finally {
+    if (prevPy === undefined) delete process.env.MLSTACK_PYTHON;
+    else process.env.MLSTACK_PYTHON = prevPy;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

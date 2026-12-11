@@ -5,7 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { Store, now } from './store.js';
 import { assertApproval, ingest, metricPoints, metricsJsonlPath, metricsPath, readLiveMetrics, runDirectory, runWorkspaceRoot, snapshotSource, trainMetricsJsonlPath } from './core.js';
 import { captureTrainingEnvironment } from './artifacts.js';
-import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, studyBudgetUsage, verifyWorktreeLocks } from './study.js';
+import {
+  assertAutonomousRunMatchesStudy,
+  assertAutonomousStudyReady,
+  findPromotableCandidates,
+  promoteCandidate,
+  studyBudgetUsage,
+  verifyWorktreeLocks,
+} from './study.js';
 import { groupMembers, sameProcess, type GroupMember } from './supervisor.js';
 import { runOutputDirectories } from './worktree.js';
 import { identity, alive } from './process.js';
@@ -426,8 +433,18 @@ async function main() {
   }
   ingest(store, run.id);
   const diag = computeAndSaveDiagnostics(store, run.id);
-  if (study.mode === 'autonomous' && study.config?.auto_prune) {
-    try { applyRetentionPolicy(store, study.id); } catch { /* Best-effort post-run auto-prune. */ }
+  if (study.mode === 'autonomous') {
+    const freshStudy = store.study(study.id);
+    if (freshStudy.config?.auto_promote) {
+      try {
+        const candidates = findPromotableCandidates(store, freshStudy.id);
+        const best = candidates[0];
+        if (best) promoteCandidate(store, freshStudy.id, best.run_ids);
+      } catch { /* Best-effort post-run auto-promote. */ }
+    }
+    if (freshStudy.config?.auto_prune) {
+      try { applyRetentionPolicy(store, freshStudy.id); } catch { /* Best-effort post-run auto-prune. */ }
+    }
   }
   appendWakeup(store.state, {
     event: 'run.settled',

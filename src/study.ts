@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep, isAbsolute } from 'node:path';
 import { Store, id, now } from './store.js';
+import { metricPoints } from './core.js';
 import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
 import {
   assertCleanGitRepo,
@@ -39,6 +40,7 @@ export interface CreateAutonomousStudyInput {
   promote_after_seeds?: number;
   keep_top_k?: number;
   auto_prune?: boolean;
+  auto_promote?: boolean;
   watchdogs?: WatchdogConfig;
   root_run_id?: string;
 }
@@ -241,6 +243,7 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
       ...(input.promote_after_seeds !== undefined ? { promote_after_seeds: input.promote_after_seeds } : {}),
       ...(input.keep_top_k !== undefined ? { keep_top_k: input.keep_top_k } : {}),
       ...(input.auto_prune !== undefined ? { auto_prune: !!input.auto_prune } : {}),
+      ...(input.auto_promote !== undefined ? { auto_promote: !!input.auto_promote } : {}),
       ...(input.watchdogs ? { watchdogs: input.watchdogs } : {}),
       approved_at: null,
       approval_digest: null,
@@ -943,6 +946,91 @@ export function promoteCandidate(
     return current;
   });
   return { study, gate };
+}
+
+export interface PromotableCandidate {
+  source_digest: string;
+  run_ids: string[];
+  representative_run_id: string;
+  representative_name: string;
+  metric: string;
+  direction: 'maximize' | 'minimize';
+  mean_value: number;
+  delta: number | null;
+  observed_distinct_seeds: number;
+  required_seeds: number;
+}
+
+function finalRunMetricValue(store: Store, run: Run): number | null {
+  if (run.ingestion !== 'complete') return null;
+  try {
+    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+    return pts.at(-1)?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Find current-epoch, unpromoted `source_digest` groups that satisfy `evaluatePromotionGate`
+ * (meeting `promote_after_seeds` distinct seeds and beating the current baseline), sorted best-first.
+ */
+export function findPromotableCandidates(store: Store, studyId: string): PromotableCandidate[] {
+  const study = store.study(studyId);
+  const currentEpoch = study.protocol_epoch ?? 1;
+  const baselineSet = new Set(
+    study.baseline_run_ids?.length
+      ? study.baseline_run_ids
+      : (study.root_run_id ? [study.root_run_id] : []),
+  );
+
+  const runs = store.list<Run>('runs').filter(r =>
+    r.study_id === studyId &&
+    r.status === 'completed' &&
+    r.ingestion === 'complete' &&
+    (r.protocol_epoch ?? 1) === currentEpoch &&
+    !!r.provenance?.source_digest &&
+    (!study.config?.metric || r.spec.metric === study.config.metric) &&
+    (!study.config?.direction || r.spec.direction === study.config.direction),
+  );
+
+  const byDigest = new Map<string, { run: Run; val: number }[]>();
+  for (const run of runs) {
+    const val = finalRunMetricValue(store, run);
+    if (val === null) continue;
+    const digest = run.provenance!.source_digest;
+    const bucket = byDigest.get(digest) ?? [];
+    bucket.push({ run, val });
+    byDigest.set(digest, bucket);
+  }
+
+  const candidates: PromotableCandidate[] = [];
+  for (const [digest, entries] of byDigest.entries()) {
+    if (entries.some(e => baselineSet.has(e.run.id))) continue;
+    const direction = entries[0]!.run.spec.direction;
+    const metric = entries[0]!.run.spec.metric;
+    // Place the best individual seed first so promoted_run_id points to the strongest replicate.
+    const sorted = [...entries].sort((a, b) => (direction === 'maximize' ? b.val - a.val : a.val - b.val));
+    const runIds = sorted.map(e => e.run.id);
+    const gate = evaluatePromotionGate(store, studyId, runIds);
+    if (!gate.eligible || !gate.promoted_run_id) continue;
+    const meanValue = sorted.reduce((acc, e) => acc + e.val, 0) / sorted.length;
+    candidates.push({
+      source_digest: digest,
+      run_ids: runIds,
+      representative_run_id: sorted[0]!.run.id,
+      representative_name: sorted[0]!.run.spec.name,
+      metric,
+      direction,
+      mean_value: Math.round(meanValue * 1e6) / 1e6,
+      delta: gate.delta,
+      observed_distinct_seeds: gate.observed_distinct_seeds,
+      required_seeds: gate.required_seeds,
+    });
+  }
+
+  candidates.sort((a, b) => (a.direction === 'maximize' ? b.mean_value - a.mean_value : a.mean_value - b.mean_value));
+  return candidates;
 }
 
 export { assertCleanGitRepo };
