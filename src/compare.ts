@@ -266,7 +266,13 @@ export function compareRunsStatistical(
     );
   }
 
-  const tieBreakerTarget = candidateRuns.length === 1 ? candidateRuns[0]! : null;
+  let tieBreakerTarget: Run | null = null;
+  if (candidateRuns.length === 1) {
+    tieBreakerTarget = candidateRuns[0]!;
+  } else if (candidateRuns.length > 1) {
+    const digests = new Set(candidateRuns.map(r => r.provenance?.source_digest).filter((d): d is string => !!d));
+    if (digests.size === 1) tieBreakerTarget = candidateRuns[0]!;
+  }
   const tieBreakerDiff = tieBreakerTarget ? runMutableDiffVsParent(store, tieBreakerTarget) : null;
 
   return {

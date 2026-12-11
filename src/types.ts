@@ -56,7 +56,12 @@ export interface RunDiagnostics {
   loss_slope_overall: number | null;
   loss_slope_early: number | null;
   loss_slope_late: number | null;
+  primary_metric?: string | null;
+  primary_metric_slope_overall?: number | null;
+  primary_metric_slope_early?: number | null;
+  primary_metric_slope_late?: number | null;
   train_val_gap: number | null;
+  train_val_relative_gap?: number | null;
   total_steps: number;
   steps_per_sec: number | null;
   wall_time_sec: number | null;

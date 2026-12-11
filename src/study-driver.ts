@@ -60,6 +60,9 @@ export interface StudyStatePacket {
     status: Run['status'];
     protocol_epoch: number;
     final_value: number | null;
+    stop_reason: string | null;
+    ingestion_error: string | null;
+    error_excerpt: string | null;
     diagnostics: RunDiagnostics | null;
     diff_excerpt: string | null;
   } | null;
@@ -87,6 +90,22 @@ function readBoundedDiff(store: Store, run: Run, maxBytes: number): string | nul
   if (!patchPath.startsWith(dir + sep) || !existsSync(patchPath)) return null;
   const tail = readTail(patchPath, maxBytes);
   return tail.text || null;
+}
+
+function readBoundedErrorExcerpt(store: Store, run: Run, maxBytes: number): string | null {
+  if (run.status === 'completed' && run.ingestion !== 'error') return null;
+  const dir = runDirectory(store, run.id);
+  const stderrPath = join(dir, 'stderr.log');
+  if (existsSync(stderrPath)) {
+    const tail = readTail(stderrPath, maxBytes);
+    if (tail.text.trim()) return tail.text.trim();
+  }
+  const stdoutPath = join(dir, 'stdout.log');
+  if (existsSync(stdoutPath)) {
+    const tail = readTail(stdoutPath, maxBytes);
+    if (tail.text.trim()) return tail.text.trim();
+  }
+  return null;
 }
 
 function renderBoundedRunTree(nodes: RunTreeNode[], maxLines = 30, maxChars = 2400): string {
@@ -151,7 +170,9 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
   if (packet.latest_run) {
     const lr = packet.latest_run;
     const flags = lr.diagnostics?.flags.length ? ` flags=[${lr.diagnostics.flags.join(',')}]` : '';
-    lines.push(`Latest run: ${lr.id} (${lr.name}) status=${lr.status} value=${lr.final_value ?? 'n/a'}${flags}`);
+    const stopStr = lr.stop_reason ? ` reason=${JSON.stringify(lr.stop_reason)}` : '';
+    const ingErrStr = lr.ingestion_error ? ` ingestion_error=${JSON.stringify(lr.ingestion_error)}` : '';
+    lines.push(`Latest run: ${lr.id} (${lr.name}) status=${lr.status} value=${lr.final_value ?? 'n/a'}${flags}${stopStr}${ingErrStr}`);
   }
   if (packet.eval_peeks.length > 0) {
     lines.push(`Eval peeks: ${packet.eval_peeks.map(p => `${p.dataset_version}/${p.split_role}=${p.peek_count}`).join(', ')}`);
@@ -169,6 +190,7 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
         loss_slope_overall: d.loss_slope_overall,
         loss_slope_early: d.loss_slope_early,
         loss_slope_late: d.loss_slope_late,
+        ...(d.primary_metric ? { primary_metric: d.primary_metric, primary_metric_slope_overall: d.primary_metric_slope_overall } : {}),
         train_val_gap: d.train_val_gap,
         total_steps: d.total_steps,
         steps_per_sec: d.steps_per_sec,
@@ -179,6 +201,9 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
         flags: d.flags,
       }),
     );
+  }
+  if (packet.latest_run?.error_excerpt) {
+    lines.push('', '## latest_run.error_excerpt', '```text', truncatePromptBlock(packet.latest_run.error_excerpt, 1500), '```');
   }
   if (packet.latest_run?.diff_excerpt) {
     lines.push('', '## latest_run.diff_excerpt', '```diff', truncatePromptBlock(packet.latest_run.diff_excerpt, 2400), '```');
@@ -279,12 +304,16 @@ export function buildStudyStatePacket(
   }
 
   const latest = studyRuns.at(-1) ?? null;
+  const latestJob = latest ? store.jobFor(latest.id) : undefined;
   const latestRun: StudyStatePacket['latest_run'] = latest ? {
     id: latest.id,
     name: latest.spec.name,
     status: latest.status,
     protocol_epoch: latest.protocol_epoch ?? 1,
     final_value: finalPrimaryMetric(store, latest),
+    stop_reason: latestJob?.reason ?? null,
+    ingestion_error: latest.ingestion_error ?? null,
+    error_excerpt: readBoundedErrorExcerpt(store, latest, 1500),
     diagnostics: latest.diagnostics ?? null,
     diff_excerpt: readBoundedDiff(store, latest, maxDiffBytes),
   } : null;

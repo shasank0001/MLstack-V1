@@ -76,18 +76,32 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
   const lossSlopeEarly = lossSeries.length >= 4 ? linearSlope(lossSeries.slice(0, mid)) : lossSlopeOverall;
   const lossSlopeLate = lossSeries.length >= 4 ? linearSlope(lossSeries.slice(mid)) : lossSlopeOverall;
 
-  // Compute train/val gap when both train and val counterparts exist
+  // Also compute slopes for the run's declared primary metric (handles maximize metrics like accuracy/F1/throughput).
+  const primarySeries = points.filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+  const primarySlopeOverall = linearSlope(primarySeries);
+  const pMid = Math.ceil(primarySeries.length / 2);
+  const primarySlopeEarly = primarySeries.length >= 4 ? linearSlope(primarySeries.slice(0, pMid)) : primarySlopeOverall;
+  const primarySlopeLate = primarySeries.length >= 4 ? linearSlope(primarySeries.slice(pMid)) : primarySlopeOverall;
+
+  // Compute train/val gap (absolute and relative) when both train and val counterparts exist
   const latestOf = (name: string) => points.filter(p => p.name === name).sort((a, b) => a.step - b.step).at(-1)?.value ?? null;
   let trainValGap: number | null = null;
+  let trainValRelativeGap: number | null = null;
   const trainLoss = latestOf('train_loss');
   const valLoss = latestOf('val_loss');
   if (trainLoss !== null && valLoss !== null) {
     trainValGap = Math.round((valLoss - trainLoss) * 1e6) / 1e6;
+    if (Math.abs(trainLoss) > 1e-6) {
+      trainValRelativeGap = Math.round(((valLoss - trainLoss) / Math.abs(trainLoss)) * 1e6) / 1e6;
+    }
   } else {
     const trainAcc = latestOf('train_acc') ?? latestOf('train_accuracy');
     const valAcc = latestOf('val_acc') ?? latestOf('val_accuracy');
     if (trainAcc !== null && valAcc !== null) {
       trainValGap = Math.round((trainAcc - valAcc) * 1e6) / 1e6;
+      if (Math.abs(trainAcc) > 1e-6) {
+        trainValRelativeGap = Math.round(((trainAcc - valAcc) / Math.abs(trainAcc)) * 1e6) / 1e6;
+      }
     }
   }
 
@@ -95,7 +109,7 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
   for (const p of points) {
     if (p.step > maxStep) maxStep = p.step;
   }
-  const stepsPerSec = telemetry?.steps_per_sec ?? computeStepsPerSec(points, wallTimeSec);
+  const stepsPerSec = telemetry?.steps_per_sec ?? computeStepsPerSec(points, wallTimeSec, run.spec.metric);
 
   const flags: string[] = [];
   if (job?.watchdog_trigger) {
@@ -105,8 +119,14 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
     if (lossSlopeOverall < -1e-6) flags.push('loss_decreasing');
     else if (lossSlopeOverall > 1e-4) flags.push('loss_increasing');
     else flags.push('loss_flat');
+  } else if (primarySlopeOverall !== null) {
+    const improving = run.spec.direction === 'maximize' ? primarySlopeOverall > 1e-6 : primarySlopeOverall < -1e-6;
+    const degrading = run.spec.direction === 'maximize' ? primarySlopeOverall < -1e-4 : primarySlopeOverall > 1e-4;
+    if (improving) flags.push('primary_metric_improving');
+    else if (degrading) flags.push('primary_metric_degrading');
+    else flags.push('primary_metric_flat');
   }
-  if (trainValGap !== null && trainValGap > 0.25) {
+  if ((trainValGap !== null && trainValGap > 0.25) || (trainValRelativeGap !== null && trainValRelativeGap > 0.25 && (trainValGap ?? 0) > 0.05)) {
     flags.push('overfitting_gap');
   }
   if (telemetry?.peak_vram_mib && telemetry.total_vram_mib && telemetry.peak_vram_mib / telemetry.total_vram_mib > 0.9) {
@@ -124,7 +144,12 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
     loss_slope_overall: lossSlopeOverall,
     loss_slope_early: lossSlopeEarly,
     loss_slope_late: lossSlopeLate,
+    primary_metric: primarySeries.length >= 2 ? run.spec.metric : null,
+    primary_metric_slope_overall: primarySlopeOverall,
+    primary_metric_slope_early: primarySlopeEarly,
+    primary_metric_slope_late: primarySlopeLate,
     train_val_gap: trainValGap,
+    train_val_relative_gap: trainValRelativeGap,
     total_steps: maxStep,
     steps_per_sec: stepsPerSec,
     wall_time_sec: wallTimeSec,

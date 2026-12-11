@@ -1,5 +1,5 @@
 name: researcher
-version: 0.8.0
+version: 1.0.0
 role: Autonomous ML Experiment Researcher
 control_plane:
   cli: mlctl --json
