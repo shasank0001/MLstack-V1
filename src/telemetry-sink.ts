@@ -1,9 +1,13 @@
-import { spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Store, now } from './store.js';
+import { metricPoints } from './core.js';
 import { syncMlflow } from './mlflow.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface SinkPublishResult {
   sink: string;
@@ -12,10 +16,19 @@ export interface SinkPublishResult {
   details?: Record<string, unknown>;
 }
 
-/** Pluggable non-blocking telemetry sink interface (v1.0 ships async MLflow; W&B/Trackio in v1.1+). */
+/** Pluggable non-blocking telemetry sink interface (ships async MLflow and Hugging Face Trackio). */
 export interface TelemetrySink {
   readonly name: string;
   publish(store: Store, runId: string): Promise<SinkPublishResult>;
+}
+
+export interface ProjectSinksFile {
+  sinks?: string[];
+  trackio?: {
+    project?: string;
+    space_id?: string | null;
+    python?: string;
+  };
 }
 
 export class MlflowTelemetrySink implements TelemetrySink {
@@ -32,6 +45,72 @@ export class MlflowTelemetrySink implements TelemetrySink {
   }
 }
 
+function resolveTrackioPython(store: Store, cfgPython?: string): string {
+  if (cfgPython) return cfgPython;
+  if (process.env.MLSTACK_TRACKIO_PYTHON) return process.env.MLSTACK_TRACKIO_PYTHON;
+  if (process.env.MLSTACK_PYTHON) return process.env.MLSTACK_PYTHON;
+  const localVenv = fileURLToPath(new URL('../../.venv/bin/python', import.meta.url));
+  if (existsSync(localVenv)) return localVenv;
+  const projVenv = join(store.root, '.venv', 'bin', 'python');
+  if (existsSync(projVenv)) return projVenv;
+  return 'python3';
+}
+
+export class TrackioTelemetrySink implements TelemetrySink {
+  readonly name = 'trackio';
+  constructor(private readonly options: { project?: string; space_id?: string | null; python?: string } = {}) {}
+
+  async publish(store: Store, runId: string): Promise<SinkPublishResult> {
+    const run = store.run(runId);
+    const study = store.study(run.study_id);
+    const py = resolveTrackioPython(store, this.options.python);
+    const helper = fileURLToPath(new URL('../../python/trackio_helper.py', import.meta.url));
+    const points = run.ingestion === 'complete' ? (() => {
+      try { return metricPoints(store, run); } catch { return []; }
+    })() : [];
+    const payload = {
+      project: this.options.project ?? store.project.name ?? 'mlstack',
+      run_id: run.id,
+      run_name: `${run.spec.name} (${run.id})`,
+      space_id: this.options.space_id ?? null,
+      config: {
+        study_id: study.id,
+        study_title: study.title,
+        protocol_epoch: run.protocol_epoch ?? 1,
+        metric: run.spec.metric,
+        direction: run.spec.direction,
+        seed: run.spec.seed ?? null,
+        parent_run_id: run.parent_run_id ?? null,
+        status: run.status,
+      },
+      metrics: points,
+    };
+    try {
+      const child = execFileAsync(py, [helper], {
+        cwd: store.root,
+        timeout: 30_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      child.child.stdin?.end(JSON.stringify(payload));
+      const { stdout } = await child;
+      const parsed = JSON.parse(stdout.trim() || '{}') as { ok?: boolean; error?: string; [k: string]: unknown };
+      if (!parsed.ok) {
+        return { sink: this.name, ok: false, error: parsed.error ?? 'Trackio helper reported failure' };
+      }
+      return { sink: this.name, ok: true, details: parsed };
+    } catch (error) {
+      const errObj = error as { stdout?: string; stderr?: string; message?: string };
+      if (errObj.stdout) {
+        try {
+          const parsed = JSON.parse(errObj.stdout.trim()) as { error?: string };
+          if (parsed.error) return { sink: this.name, ok: false, error: parsed.error };
+        } catch { /* Fall through to error message. */ }
+      }
+      return { sink: this.name, ok: false, error: errObj.message ?? String(error) };
+    }
+  }
+}
+
 const defaultSinks: TelemetrySink[] = [new MlflowTelemetrySink()];
 
 export function registerTelemetrySink(sink: TelemetrySink): void {
@@ -40,14 +119,71 @@ export function registerTelemetrySink(sink: TelemetrySink): void {
   else defaultSinks.push(sink);
 }
 
-/** Publish a run synchronously through all registered sinks and record per-sink status. */
+export function loadProjectSinksConfig(store: Store): ProjectSinksFile {
+  const cfgPath = join(store.state, 'sinks.json');
+  if (!existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as ProjectSinksFile;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Resolve all active sinks for a run from in-memory registrations, `.mlstack/sinks.json`, and `study.config.sinks`. */
+export function resolveConfiguredSinks(store: Store, runId?: string): TelemetrySink[] {
+  const fileCfg = loadProjectSinksConfig(store);
+  let studySinkNames: string[] | undefined;
+  if (runId) {
+    try {
+      const run = store.run(runId);
+      const study = store.study(run.study_id);
+      if (study.config?.sinks && study.config.sinks.length > 0) {
+        studySinkNames = study.config.sinks;
+      }
+    } catch { /* Run/study may not exist yet. */ }
+  }
+
+  const requestedNames = studySinkNames ?? fileCfg.sinks;
+  const resolved: TelemetrySink[] = [];
+  const seen = new Set<string>();
+  const add = (sink: TelemetrySink) => {
+    if (!seen.has(sink.name)) {
+      seen.add(sink.name);
+      resolved.push(sink);
+    }
+  };
+
+  if (requestedNames && requestedNames.length > 0) {
+    for (const name of requestedNames) {
+      const registered = defaultSinks.find(s => s.name === name);
+      if (registered) {
+        add(registered);
+      } else if (name === 'mlflow') {
+        add(new MlflowTelemetrySink());
+      } else if (name === 'trackio') {
+        add(new TrackioTelemetrySink(fileCfg.trackio ?? {}));
+      }
+    }
+    // Preserve custom in-memory test sinks registered in the current process.
+    for (const s of defaultSinks) {
+      if (s.name !== 'mlflow' && s.name !== 'trackio') add(s);
+    }
+  } else {
+    for (const s of defaultSinks) add(s);
+  }
+  return resolved;
+}
+
+/** Publish a run synchronously through all configured/provided sinks and record per-sink status. */
 export async function publishToSinks(
   store: Store,
   runId: string,
-  sinks: TelemetrySink[] = defaultSinks,
+  sinks?: TelemetrySink[],
 ): Promise<SinkPublishResult[]> {
+  const activeSinks = sinks ?? resolveConfiguredSinks(store, runId);
   const results: SinkPublishResult[] = [];
-  for (const sink of sinks) {
+  for (const sink of activeSinks) {
     let result: SinkPublishResult;
     try {
       result = await sink.publish(store, runId);
@@ -77,14 +213,16 @@ export async function publishToSinks(
  * and diagnostics settle immediately without blocking on external sink I/O.
  */
 export function dispatchAsyncSinks(store: Store, runId: string): void {
-  const customSinks = defaultSinks.filter(s => s.name !== 'mlflow');
-  const hasMlflow = defaultSinks.some(s => s.name === 'mlflow');
-  const mlflowMissing = hasMlflow && !!(process.env.MLSTACK_PYTHON && !existsSync(process.env.MLSTACK_PYTHON));
+  const activeSinks = resolveConfiguredSinks(store, runId);
+  const builtinNames = new Set(['mlflow', 'trackio']);
+  const customSinks = activeSinks.filter(s => !builtinNames.has(s.name));
+  const builtinSinks = activeSinks.filter(s => builtinNames.has(s.name));
+  const mlflowMissing = builtinSinks.some(s => s.name === 'mlflow') && !!(process.env.MLSTACK_PYTHON && !existsSync(process.env.MLSTACK_PYTHON));
 
   store.transaction(() => {
     const run = store.run(runId);
     const pending: NonNullable<typeof run.sink_status> = { ...(run.sink_status ?? {}) };
-    for (const sink of defaultSinks) {
+    for (const sink of activeSinks) {
       if (sink.name === 'mlflow' && mlflowMissing) {
         const msg = `MLflow Python interpreter not found: ${process.env.MLSTACK_PYTHON}`;
         run.mlflow_error = msg;
@@ -113,10 +251,11 @@ export function dispatchAsyncSinks(store: Store, runId: string): void {
     });
   }
 
-  if (!hasMlflow || mlflowMissing) return;
+  const spawnableBuiltins = builtinSinks.filter(s => !(s.name === 'mlflow' && mlflowMissing));
+  if (spawnableBuiltins.length === 0) return;
 
   const runnerScript = fileURLToPath(new URL('./telemetry-sink.js', import.meta.url));
-  const child = spawn(process.execPath, [runnerScript, store.root, runId], {
+  const child = spawn(process.execPath, [runnerScript, store.root, runId, spawnableBuiltins.map(s => s.name).join(',')], {
     detached: true,
     stdio: 'ignore',
     cwd: store.root,
@@ -126,10 +265,11 @@ export function dispatchAsyncSinks(store: Store, runId: string): void {
       store.transaction(() => {
         const run = store.run(runId);
         const msg = `Async sink spawn failed: ${error.message}`;
-        run.sink_status = {
-          ...(run.sink_status ?? {}),
-          mlflow: { status: 'error', updated_at: now(), error: msg },
-        };
+        const nextStatus = { ...(run.sink_status ?? {}) };
+        for (const s of spawnableBuiltins) {
+          nextStatus[s.name] = { status: 'error', updated_at: now(), error: msg };
+        }
+        run.sink_status = nextStatus;
         store.put('runs', run);
       });
     } catch { /* Store may already be closed. */ }
@@ -143,10 +283,13 @@ const isEntrypoint = (() => {
   catch { return false; }
 })();
 if (isEntrypoint) {
-  const [root, runId] = process.argv.slice(2);
+  const [root, runId, sinkFilter] = process.argv.slice(2);
   if (root && runId && existsSync(join(root, '.mlstack', 'ledger.db'))) {
     const store = new Store(root);
-    publishToSinks(store, runId)
+    const configured = resolveConfiguredSinks(store, runId);
+    const requested = sinkFilter ? new Set(sinkFilter.split(',').filter(Boolean)) : null;
+    const toRun = requested ? configured.filter(s => requested.has(s.name)) : configured;
+    publishToSinks(store, runId, toRun)
       .catch(() => { /* Errors are already recorded in sink_status/mlflow_error. */ })
       .finally(() => store.close());
   }

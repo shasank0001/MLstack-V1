@@ -13,11 +13,14 @@ function summary(store: Store, run: Run) {
   let points: ReturnType<typeof metricPoints> = [];
   try { points = metricPoints(store, run).filter(point => point.name === run.spec.metric).sort((a, b) => a.step - b.step); }
   catch (error) { metric_error = error instanceof Error ? error.message : String(error); }
-  return { id: run.id, name: compactText(run.spec.name), study_id: run.study_id, kind: run.kind, status: run.status,
+  return { id: run.id, name: compactText(run.spec.name), study_id: run.study_id, parent_run_id: run.parent_run_id ?? null,
+    protocol_epoch: run.protocol_epoch ?? 1, kind: run.kind, status: run.status,
     metric: run.spec.metric, direction: run.spec.direction, final_metric: points.at(-1) ?? null,
+    diff_stats: run.diff_stats ?? null, diagnostics: run.diagnostics ?? null,
     ingestion: run.ingestion, ingestion_error: run.ingestion_error ? compactText(run.ingestion_error, 2000) : null,
     metric_error: metric_error ? compactText(metric_error, 2000) : null, mlflow: run.mlflow,
     mlflow_error: run.mlflow_error ? compactText(run.mlflow_error, 2000) : null,
+    sink_status: run.sink_status ?? null,
     capture: run.capture ?? null, capture_error: run.capture_error ?? null,
     ...(run.import_source ? { import_source: run.import_source } : {}) };
 }
@@ -48,6 +51,7 @@ export async function inspectRuns(store: Store, options: ReadOptions = {}, signa
     const all = store.list<Run>('runs').reverse();
     return { project: store.project, state_reconciled: !options.read_only, studies: store.list<Study>('studies').slice(-10),
       runs: all.slice(offset, offset + limit).map(run => summary(store, run)), total_runs: all.length,
+      eval_peeks: store.listEvalPeeks(),
       next_offset: offset + limit < all.length ? offset + limit : null };
   }
   const runs = ids.map(key => {
@@ -93,6 +97,6 @@ export async function inspectRuns(store: Store, options: ReadOptions = {}, signa
       compatibility.push({ ...facts, reasons: facts.reasons.map(reason => compactText(reason)) });
     } catch (error) { compatibility.push({ run_ids: [ids[i], ids[j]], error: error instanceof Error ? error.message : String(error) }); }
   }
-  return { project: store.project.id, runs, compatibility, state_reconciled: !options.read_only, waited_seconds: waited / 1000,
+  return { project: store.project.id, runs, compatibility, eval_peeks: store.listEvalPeeks(), state_reconciled: !options.read_only, waited_seconds: waited / 1000,
     guidance: 'Interpret these captured observations using the code and evaluation scope. Metric series are compact excerpts: use total_metric_points and total_points for counts; first/last may also occur in recent. Null counts mean evidence was unavailable or unreadable. Matching declared identities do not prove evaluation correctness. No repeated polling is needed for finished runs.' };
 }

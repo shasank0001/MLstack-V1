@@ -14,7 +14,8 @@ import { buildStudyStatePacket, formatUnlockReviewPrompt, runAutonomousStudyLoop
 import { buildRunTree } from './src/compare.js';
 import { launch, reconcile, stopManagedRun } from './src/supervisor.js';
 import { inspectRuns } from './src/inspection.js';
-import { importMlflow, syncMlflow } from './src/mlflow.js';
+import { importMlflow } from './src/mlflow.js';
+import { MlflowTelemetrySink, publishToSinks } from './src/telemetry-sink.js';
 import { captureRunArtifacts } from './src/artifacts.js';
 import { readTail } from './src/evidence.js';
 import { getContextMemory } from './src/memory.js';
@@ -31,11 +32,15 @@ const options = {
   scope: { type: 'string' }, key: { type: 'string' }, text: { type: 'string' }, query: { type: 'string' }, refresh: { type: 'boolean' }, plain: { type: 'boolean' },
   reject: { type: 'boolean' }, reason: { type: 'string' },
 } as const;
-const help = `MLStack 1.0 — local ML experiment workbench
+const help = `MLStack 1.2 — Pi interactive terminal UI & local ML experiment workbench
 
-Usage: npm start -- --project /path/to/repository COMMAND [options]
-Without a command, opens the workbench. Commands work without model credentials.
+Primary usage (interactive Pi chat UI):
+  mlstack --project /path/to/repository chat [--model PROVIDER/MODEL] [--plain]
 
+For deterministic control-plane automation (autonomous studies, datasets, sinks, reports, JSON API):
+  Use \`mlctl --json\` (run \`mlctl --help\` for the complete canonical CLI).
+
+Legacy mlstack commands (kept for backward compatibility; prefer \`mlctl\` for new scripts):
   ml                                        List bundled workflows and mode controls
   init                                      Initialize project state and notes
   study --title TEXT --hypothesis TEXT       Create a study
@@ -155,7 +160,11 @@ export async function execute(store: Store, args: string[], confirm: Confirm, ou
     }
     case 'logs': store.run(key()); print({ stdout: tail(join(runDirectory(store, key()), 'stdout.log')), stderr: tail(join(runDirectory(store, key()), 'stderr.log')), supervisor: tail(join(runDirectory(store, key()), 'supervisor.log')) }); return;
     case 'ingest': print(ingest(store, key())); return;
-    case 'sync-mlflow': print(await syncMlflow(store, key())); return;
+    case 'sync-mlflow': {
+      await publishToSinks(store, key(), [new MlflowTelemetrySink()]);
+      print(store.run(key()));
+      return;
+    }
     case 'capture-artifacts': print(captureRunArtifacts(store, key(), { refresh: v.refresh })); return;
     case 'import-mlflow': {
       const direction = required(v.direction, '--direction');

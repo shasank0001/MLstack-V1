@@ -31,6 +31,7 @@ import { applyRetentionPolicy } from './retention.js';
 import { dispatchAsyncSinks } from './telemetry-sink.js';
 import { readTail } from './evidence.js';
 import { isGpuCapableLauncher } from './provenance.js';
+import { wrapCommandWithSandbox } from './sandbox.js';
 import type { MetricPoint, Run, Study, WatchdogTrigger } from './types.js';
 
 interface PhaseResult {
@@ -79,11 +80,33 @@ async function runPhase(
   let watchdogInFlight = false;
   let phaseDone = false;
 
-  const child = spawn(command[0]!, command.slice(1), {
+  const { outputsDir, checkpointsDir } = runOutputDirectories(store, run.id);
+  const wrapped = wrapCommandWithSandbox({
+    command,
+    env,
+    cwd,
+    projectRoot: store.root,
+    runDir: dir,
+    outputsDir,
+    checkpointsDir,
+    metricsOutputPath: env.MLSTACK_METRICS_PATH,
+    study,
+    phase: isEvalPhase ? 'eval' : 'train',
+  });
+  store.transaction(() => {
+    const active = store.job(jobId);
+    active.sandbox = wrapped.info;
+    store.putJob(active);
+    if (wrapped.info.fallback_reason) {
+      store.event('sandbox.fallback', jobId, { run_id: run.id, phase: isEvalPhase ? 'eval' : 'train', ...wrapped.info });
+    }
+  });
+
+  const child = spawn(wrapped.command[0]!, wrapped.command.slice(1), {
     cwd,
     detached: true,
     stdio: ['ignore', handles[0], handles[1]],
-    env,
+    env: wrapped.env,
   });
   let childRef = child.pid ? identity(child.pid) : null;
 
@@ -377,6 +400,7 @@ async function main() {
       MLSTACK_OUTPUT_DIR: outputsDir,
       MLSTACK_CHECKPOINT_DIR: checkpointsDir,
       MLSTACK_WORKTREE_DIR: execCwd,
+      MLSTACK_ERROR_SLICES_PATH: join(dir, 'eval_slices.json'),
       ...(run.spec.seed !== undefined ? { MLSTACK_SEED: String(run.spec.seed) } : {}),
     };
     const trainEnv: NodeJS.ProcessEnv = {

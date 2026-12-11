@@ -15,12 +15,17 @@ import {
   adoptBaselineRun,
   approveAutonomousStudy,
   approveStudyUnlock,
+  completeStudy,
   createAutonomousStudy,
+  evaluatePromotionGate,
+  findPromotableCandidates,
   prepareAutonomousRun,
   prepareStudyApproval,
   promoteCandidate,
   proposeStudyUnlock,
   rejectStudyUnlock,
+  resumeStudy,
+  stopStudy,
   studyBudgetUsage,
 } from './src/study.js';
 import { applyRetentionPolicy } from './src/retention.js';
@@ -28,7 +33,8 @@ import { buildStudyStatePacket } from './src/study-driver.js';
 import { listProfiles, loadProfile } from './src/profile.js';
 import { inspectDataset } from './src/dataset-inspect.js';
 import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
-import { launch, requestCancellation, stopManagedRun } from './src/supervisor.js';
+import { launch, reconcile, requestCancellation, stopManagedRun } from './src/supervisor.js';
+import { publishToSinks, resolveConfiguredSinks } from './src/telemetry-sink.js';
 import { readTail } from './src/evidence.js';
 import type { Job, Run, Study } from './src/types.js';
 
@@ -40,24 +46,29 @@ Global flags:
   --project <dir>        Project root directory (default: cwd)
 
 Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
+  mlctl init
   mlctl status [--study <id>]
+  mlctl reconcile
   mlctl study create --title <t> --hypothesis <h> [--mode interactive|autonomous] [--config <json>] [--root-run <id>]
   mlctl study list
   mlctl study show <study_id>
   mlctl study approve <study_id> [--yes]            (human TTY confirmation required)
   mlctl study adopt-baseline <study_id> --run <run_id>
+  mlctl study stop|complete|resume <study_id> [--reason <text>]
   mlctl study propose-unlock <study_id> --patch <file> --reason <text> [--by <author>]
   mlctl study approve-unlock <study_id> [--yes]     (human TTY confirmation required)
   mlctl study reject-unlock <study_id> [--reason <text>]
-  mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>]
+  mlctl study candidates <study_id>
+  mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>] [--dry-run]
   mlctl study prune <study_id> [--keep-top-k <k>] [--dry-run]
   mlctl study step <study_id> [--prompt]
   mlctl profile show [name]
   mlctl profile list
-  mlctl inspect <path> [--label <col>] [--no-cache]
-  mlctl run propose --study <study_id> (--spec <file> | --spec-json <json> | --name <n> [--parent <id>] [--seed <int>])
+  mlctl dataset inspect <path> [--label <col>] [--no-cache]  (alias: mlctl inspect <path>)
+  mlctl run propose --study <study_id> (--spec <file> | --spec-json <json> | --name <n> [--parent <id>] [--seed <int>] [--timeout <sec>] [--artifacts <a,b>])
   mlctl run approve <run_id> [--yes]                (human TTY confirmation required)
   mlctl run launch <run_id>
+  mlctl run wait <run_id> [--timeout <sec>]
   mlctl run show <run_id>
   mlctl runs [--study <study_id>] [--status <status>] [--limit <n>]
   mlctl runs tree [--study <study_id>]
@@ -67,6 +78,7 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl compare --baseline <id1,id2,...> --candidate <id3,id4,...> [--aggregation final|best|mean] [--seed <int>]
   mlctl logs <run_id> [--tail <bytes>]
   mlctl cancel <run_id> [--orphan] [--yes]          (--orphan requires human TTY confirmation)
+  mlctl sink list | status [<run_id>] | retry <run_id> [--sink <name>]
   mlctl events [--limit <n>] [--since <seq>] [--aggregate <id>] [--type <type>]
 `;
 }
@@ -166,6 +178,10 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
       orphan: { type: 'boolean', default: false },
       label: { type: 'string' },
       'no-cache': { type: 'boolean', default: false },
+      timeout: { type: 'string' },
+      artifacts: { type: 'string' },
+      sink: { type: 'string' },
+      out: { type: 'string' },
     },
   });
 
@@ -173,8 +189,8 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
   if (values.help || !cmd || cmd === 'help') {
     return { code: 0, output: { help: help() } };
   }
-  if (cmd === 'inspect') {
-    const targetPath = required(sub, '<path>');
+  if (cmd === 'inspect' || (cmd === 'dataset' && sub === 'inspect')) {
+    const targetPath = required(cmd === 'dataset' ? arg3 : sub, '<path>');
     const root = resolve(values.project ?? process.env.MLSTACK_PROJECT ?? process.cwd());
     const result = inspectDataset(targetPath, {
       projectRoot: root,
@@ -198,12 +214,22 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
     cmd === 'compare' ||
     cmd === 'logs' ||
     cmd === 'events' ||
-    (cmd === 'study' && (sub === 'list' || sub === 'show' || sub === 'step' || (sub === 'prune' && values['dry-run']))) ||
-    (cmd === 'run' && sub === 'show');
+    (cmd === 'sink' && (sub === 'list' || sub === 'status')) ||
+    (cmd === 'study' && (sub === 'list' || sub === 'show' || sub === 'step' || sub === 'candidates' || (sub === 'prune' && values['dry-run']) || (sub === 'promote' && values['dry-run']))) ||
+    (cmd === 'run' && (sub === 'show' || sub === 'wait'));
 
   const store = new Store(root, { readOnly: isReadOnlyCommand });
   try {
     switch (cmd) {
+      case 'init': {
+        return { code: 0, output: { project: store.project, state_dir: store.state, ledger: store.dbPath } };
+      }
+
+      case 'reconcile': {
+        const jobs = reconcile(store);
+        return { code: 0, output: { reconciled_at: new Date().toISOString(), jobs } };
+      }
+
       case 'status': {
         const studies = store.list<Study>('studies')
           .filter(s => !values.study || s.id === values.study)
@@ -275,6 +301,22 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
             const runId = required(values.run, '--run');
             return { code: 0, output: { study: adoptBaselineRun(store, studyId, runId) } };
           }
+          case 'stop': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: { study: stopStudy(store, studyId, values.reason) } };
+          }
+          case 'complete': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: { study: completeStudy(store, studyId, values.reason) } };
+          }
+          case 'resume': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: { study: resumeStudy(store, studyId, values.reason) } };
+          }
+          case 'candidates': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            return { code: 0, output: { study_id: studyId, candidates: findPromotableCandidates(store, studyId) } };
+          }
           case 'propose-unlock': {
             const studyId = required(arg3 ?? values.study, '<study_id>');
             const patch = required(values.patch, '--patch');
@@ -310,6 +352,9 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
             const studyId = required(arg3 ?? values.study, '<study_id>');
             const candIds = required(values.runs, '--runs').split(',').map(s => s.trim()).filter(Boolean);
             const baseIds = values.baseline ? values.baseline.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+            if (values['dry-run']) {
+              return { code: 0, output: { dry_run: true, gate: evaluatePromotionGate(store, studyId, candIds, baseIds) } };
+            }
             return { code: 0, output: promoteCandidate(store, studyId, candIds, baseIds) };
           }
           case 'prune': {
@@ -342,6 +387,8 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
                 name: values.name,
                 ...(values.parent ? { parent_run_id: values.parent } : {}),
                 ...(values.seed !== undefined ? { seed: parseIntFlag(values.seed, '--seed', -2147483648) } : {}),
+                ...(values.timeout !== undefined ? { timeout_seconds: parseIntFlag(values.timeout, '--timeout', 1) } : {}),
+                ...(values.artifacts ? { artifacts: values.artifacts.split(',').map(s => s.trim()).filter(Boolean) } : {}),
                 ...(values['split-digest'] ? { split_digest: values['split-digest'] } : {}),
                 ...(values['split-role'] ? { split_role: values['split-role'] } : {}),
               };
@@ -372,6 +419,30 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
             const runId = required(arg3 ?? values.run, '<run_id>');
             const job = launch(store, runId);
             return { code: 0, output: { job, run: store.run(runId) } };
+          }
+          case 'wait': {
+            const runId = required(arg3 ?? values.run, '<run_id>');
+            const timeoutSec = Math.min(3600, parseIntFlag(values.timeout, '--timeout', 1) ?? 120);
+            const startMs = Date.now();
+            const deadline = startMs + timeoutSec * 1000;
+            let run = store.run(runId);
+            while (Date.now() < deadline) {
+              run = store.run(runId);
+              const settled = run.status !== 'active' && (run.status === 'proposed' || run.status === 'approved' || run.status === 'unknown' || run.ingestion !== 'pending');
+              if (settled) break;
+              await new Promise(res => setTimeout(res, 200));
+            }
+            const job = store.jobFor(runId) ?? null;
+            const settled = run.status !== 'active' && (run.status === 'proposed' || run.status === 'approved' || run.status === 'unknown' || run.ingestion !== 'pending');
+            return {
+              code: settled ? 0 : 2,
+              output: {
+                run,
+                job,
+                settled,
+                waited_sec: Math.round(((Date.now() - startMs) / 1000) * 100) / 100,
+              },
+            };
           }
           case 'show': {
             const runId = required(arg3 ?? values.run, '<run_id>');
@@ -508,6 +579,35 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
         }
         const job = requestCancellation(store, runId);
         return { code: 0, output: { job } };
+      }
+
+      case 'sink': {
+        if (sub === 'list') {
+          const configured = resolveConfiguredSinks(store).map(s => s.name);
+          return { code: 0, output: { configured_sinks: configured, supported_builtin_sinks: ['mlflow', 'trackio'] } };
+        }
+        if (sub === 'status') {
+          const runId = arg3 ?? values.run;
+          if (runId) {
+            const run = store.run(runId);
+            return { code: 0, output: { run_id: run.id, sink_status: run.sink_status ?? {}, mlflow: run.mlflow, mlflow_error: run.mlflow_error } };
+          }
+          const runs = store.list<Run>('runs').slice(-25).reverse().map(r => ({
+            run_id: r.id,
+            status: r.status,
+            sink_status: r.sink_status ?? {},
+          }));
+          return { code: 0, output: { runs } };
+        }
+        if (sub === 'retry') {
+          const runId = required(arg3 ?? values.run, '<run_id>');
+          const configured = resolveConfiguredSinks(store, runId);
+          const filtered = values.sink ? configured.filter(s => s.name === values.sink) : configured;
+          if (filtered.length === 0) throw new Error(`Sink not configured: ${values.sink ?? '(none)'}`);
+          const results = await publishToSinks(store, runId, filtered);
+          return { code: results.every(r => r.ok) ? 0 : 1, output: { run_id: runId, results, sink_status: store.run(runId).sink_status ?? {} } };
+        }
+        throw new Error(`Unknown sink subcommand: ${sub ?? '(none)'}`);
       }
 
       case 'events': {

@@ -15,7 +15,7 @@ import {
   validateRelativeWorktreePath,
 } from './worktree.js';
 import { compareRunsStatistical } from './compare.js';
-import type { AutonomousStudyConfig, Job, Protocol, Run, RunSpec, Study, UnlockProposal, WatchdogConfig } from './types.js';
+import type { AutonomousStudyConfig, Job, Protocol, Run, RunSpec, SandboxConfig, Study, StudyStatus, UnlockProposal, WatchdogConfig } from './types.js';
 
 const MAX_IMMUTABLE_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB — lock small eval/split scripts & manifests, never multi-GB datasets.
 
@@ -37,9 +37,14 @@ export interface CreateAutonomousStudyInput {
   max_wall_time_sec: number;
   max_total_wall_time_sec: number;
   promote_after_seeds?: number;
+  promote_require_ci?: boolean;
   keep_top_k?: number;
   auto_prune?: boolean;
   auto_promote?: boolean;
+  warn_eval_peeks?: number;
+  max_concurrent_runs?: number;
+  sandbox?: SandboxConfig;
+  sinks?: string[];
   watchdogs?: WatchdogConfig;
   root_run_id?: string;
 }
@@ -249,9 +254,14 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
       max_wall_time_sec: input.max_wall_time_sec,
       max_total_wall_time_sec: input.max_total_wall_time_sec,
       ...(input.promote_after_seeds !== undefined ? { promote_after_seeds: input.promote_after_seeds } : {}),
+      ...(input.promote_require_ci !== undefined ? { promote_require_ci: !!input.promote_require_ci } : {}),
       ...(input.keep_top_k !== undefined ? { keep_top_k: input.keep_top_k } : {}),
       ...(input.auto_prune !== undefined ? { auto_prune: !!input.auto_prune } : {}),
       ...(input.auto_promote !== undefined ? { auto_promote: !!input.auto_promote } : {}),
+      ...(input.warn_eval_peeks !== undefined ? { warn_eval_peeks: input.warn_eval_peeks } : {}),
+      ...(input.max_concurrent_runs !== undefined ? { max_concurrent_runs: input.max_concurrent_runs } : {}),
+      ...(input.sandbox ? { sandbox: input.sandbox } : {}),
+      ...(input.sinks ? { sinks: [...new Set(input.sinks.map(s => s.trim()).filter(Boolean))] } : {}),
       ...(input.watchdogs ? { watchdogs: input.watchdogs } : {}),
       approved_at: null,
       approval_digest: null,
@@ -283,6 +293,27 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
     throw error;
   }
 }
+
+export function setStudyStatus(store: Store, studyId: string, nextStatus: Extract<StudyStatus, 'active' | 'completed' | 'stopped'>, reason?: string): Study {
+  return store.transaction(() => {
+    const study = store.study(studyId);
+    if (study.status === 'paused_awaiting_approval' && nextStatus === 'active') {
+      throw new Error('Study is paused awaiting unlock approval; run approve-unlock or reject-unlock instead');
+    }
+    const previous = study.status ?? 'active';
+    study.status = nextStatus;
+    store.put('studies', study);
+    store.event('study.status_changed', study.id, { previous, status: nextStatus, reason: reason ?? null });
+    return study;
+  });
+}
+
+export const stopStudy = (store: Store, studyId: string, reason = 'Stopped by user'): Study =>
+  setStudyStatus(store, studyId, 'stopped', reason);
+export const completeStudy = (store: Store, studyId: string, reason = 'Completed by user'): Study =>
+  setStudyStatus(store, studyId, 'completed', reason);
+export const resumeStudy = (store: Store, studyId: string, reason = 'Resumed by user'): Study =>
+  setStudyStatus(store, studyId, 'active', reason);
 
 /** Adopt an existing completed interactive baseline run as the study's root parent_run_id. */
 export function adoptBaselineRun(store: Store, studyId: string, runId: string): Study {
