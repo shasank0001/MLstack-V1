@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { computeDatasetCacheKey, inspectDataset, type DatasetInspectResult } from '../src/dataset-inspect.js';
@@ -90,9 +90,35 @@ test('mlctl inspect extracts compact schema, nulls, cardinality, class balance, 
     assert.equal(tRes.rows, 4);
     assert.equal(tRes.samples.length, 3);
 
-    // Internal .mlstack state files cannot be inspected.
+    // Internal .mlstack state files cannot be inspected directly OR via a symlink.
     writeFileSync(join(root, '.mlstack', 'secret.txt'), 'private');
     assert.throws(() => inspectDataset('.mlstack/secret.txt', { projectRoot: root }), /\.mlstack/);
+    symlinkSync(join(root, '.mlstack', 'secret.txt'), join(root, 'data', 'secret-link.txt'));
+    assert.throws(() => inspectDataset('data/secret-link.txt', { projectRoot: root }), /\.mlstack/);
+
+    // Wide CSV (>16 cols): explicit --label beyond col 16 is preserved, and maxColumns is part of cache_key.
+    const wideHeaders = Array.from({ length: 20 }, (_, i) => `f${i}`);
+    wideHeaders.push('my_target');
+    const wideRows = [
+      wideHeaders.join(','),
+      [...Array.from({ length: 20 }, (_, i) => String(i)), 'pos'].join(','),
+      [...Array.from({ length: 20 }, (_, i) => String(i + 1)), 'neg'].join(','),
+      [...Array.from({ length: 20 }, (_, i) => String(i + 2)), 'pos'].join(','),
+    ];
+    const widePath = join(root, 'data', 'wide.csv');
+    writeFileSync(widePath, wideRows.join('\n') + '\n');
+    const wideSmall = inspectDataset('data/wide.csv', { projectRoot: root, labelColumn: 'my_target', maxColumns: 4 });
+    assert.equal(wideSmall.cached, false);
+    assert.equal(wideSmall.schema.length, 4);
+    assert.equal(wideSmall.class_balance?.col, 'my_target');
+    assert.equal(wideSmall.class_balance?.classes, 2);
+
+    const wideDefault = inspectDataset('data/wide.csv', { projectRoot: root, labelColumn: 'my_target', maxColumns: 16 });
+    assert.equal(wideDefault.cached, false, 'Different maxColumns must not hit the smaller maxColumns cache entry');
+    assert.notEqual(wideDefault.cache_key, wideSmall.cache_key);
+    assert.equal(wideDefault.schema.length, 16);
+    assert.equal(wideDefault.class_balance?.col, 'my_target');
+    assert.equal(wideDefault.cols, 21);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

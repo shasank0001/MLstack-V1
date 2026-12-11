@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -11,12 +12,16 @@ import {
   approveAutonomousStudy,
   approveStudyUnlock,
   createAutonomousStudy,
+  findPromotableCandidates,
   prepareAutonomousRun,
   promoteCandidate,
   proposeStudyUnlock,
+  rejectStudyUnlock,
   studyBudgetUsage,
   verifyWorktreeLocks,
 } from '../src/study.js';
+import { computeAndSaveDiagnostics } from '../src/diagnostics.js';
+import { buildStudyStatePacket } from '../src/study-driver.js';
 import { compareRunsStatistical } from '../src/compare.js';
 import { createIdleTracker, evaluateTier1Watchdogs, evaluateTier2Watchdogs } from '../src/watchdogs.js';
 import { applyRetentionPolicy } from '../src/retention.js';
@@ -657,4 +662,250 @@ test('Tier 1 watchdogs ignore recovered CUDA OOM, non-loss null JSONL fields, an
     config: { startup_grace_sec: 10, idle_window_sec: 100 },
   });
   assert.equal(hung?.code, 'gpu_cpu_idle');
+});
+
+test('mlctl run approve, study approve-unlock TOCTOU binding, and cancel --orphan approval gate', async () => {
+  // 1. mlctl run approve rejects when source file changes while confirmation is pending (and shows Source digest).
+  const f = fixture();
+  try {
+    const run = propose(f.store, f.study.id, spec());
+    let seenPrompt = '';
+    await assert.rejects(
+      runMlctl(['run', 'approve', run.id, '--project', f.root], {
+        confirm: async msg => {
+          seenPrompt = msg;
+          writeFileSync(join(f.root, 'model.py'), '# mutated while waiting for human confirmation\n');
+          return true;
+        },
+      }),
+      /pending/i,
+    );
+    assert.match(seenPrompt, /Source digest:/);
+    assert.equal(f.store.run(run.id).status, 'proposed');
+
+    // 2. mlctl cancel --orphan fails closed on non-TTY without explicit approval (even with --yes).
+    await assert.rejects(
+      runMlctl(['cancel', run.id, '--orphan', '--yes', '--project', f.root]),
+      /interactive terminal|TTY/i,
+    );
+  } finally { f.cleanup(); }
+
+  // 3. mlctl study approve-unlock rejects when pending_unlock is swapped while confirmation is pending.
+  const g = gitBench();
+  try {
+    const study = createAutonomousStudy(g.store, {
+      title: 'Unlock TOCTOU', hypothesis: 'Reject swapped patch',
+      command_template: [process.execPath, 'train.mjs'],
+      immutable_paths: ['eval.mjs'], mutable_paths: ['train.mjs'],
+      max_runs: 3, max_wall_time_sec: 30, max_total_wall_time_sec: 90,
+    });
+    approveAutonomousStudy(g.store, study.id);
+    const patch1 = join(g.root, 'p1.patch');
+    const patch2 = join(g.root, 'p2.patch');
+    writeFileSync(patch1, 'diff --git a/eval.mjs b/eval.mjs\n--- a/eval.mjs\n+++ b/eval.mjs\n@@ -1 +1 @@\n-console.log("eval");\n+console.log("eval-v1");\n');
+    writeFileSync(patch2, 'diff --git a/eval.mjs b/eval.mjs\n--- a/eval.mjs\n+++ b/eval.mjs\n@@ -1 +1 @@\n-console.log("eval");\n+console.log("eval-v2");\n');
+    proposeStudyUnlock(g.store, study.id, patch1, 'First patch');
+    await assert.rejects(
+      runMlctl(['study', 'approve-unlock', study.id, '--project', g.root], {
+        confirm: async () => {
+          // Concurrent swap of pending unlock proposal while human confirmation is pending.
+          rejectStudyUnlock(g.store, study.id, 'swapped');
+          proposeStudyUnlock(g.store, study.id, patch2, 'Swapped patch');
+          return true;
+        },
+      }),
+      /changed while approval was pending/i,
+    );
+    assert.equal(g.store.study(study.id).protocol_epoch, 1);
+  } finally { g.cleanup(); }
+});
+
+test('post-unlock epoch-2 promotion/auto_promote succeeds after clearing epoch-1 baseline, and fresh-turn prompt includes structured packet sections', async () => {
+  const g = gitBench();
+  try {
+    writeFileSync(join(g.root, 'train.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.env.MLSTACK_METRICS_JSONL_PATH, JSON.stringify({ name: 'val_acc', value: 0.88, step: 1 }) + '\\n');",
+    ].join('\n') + '\n');
+    mkdirSync(join(g.root, 'research'), { recursive: true });
+    writeFileSync(join(g.root, 'research', 'summary.md'), '# Research Summary\nEpoch 1 baseline established.\n');
+    execFileSync('git', ['add', 'train.mjs', 'research/summary.md'], { cwd: g.root, stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('git', ['commit', '-m', 'emit metric and summary'], { cwd: g.root, stdio: ['ignore', 'pipe', 'pipe'] });
+
+    const study = createAutonomousStudy(g.store, {
+      title: 'Post-Unlock Promote', hypothesis: 'Epoch 2 promotes cleanly',
+      command_template: [process.execPath, 'train.mjs'],
+      metric: 'val_acc', direction: 'maximize',
+      protocol: { dataset: 'bench-v1', split: 'val', evaluation: 'top1' },
+      immutable_paths: ['eval.mjs'], mutable_paths: ['train.mjs'],
+      max_runs: 5, max_wall_time_sec: 30, max_total_wall_time_sec: 150,
+      auto_promote: true,
+    });
+    approveAutonomousStudy(g.store, study.id);
+
+    // Complete and promote an epoch-1 baseline run.
+    const r1 = prepareAutonomousRun(g.store, study.id, { name: 'epoch1-base', seed: 1 });
+    launch(g.store, r1.id);
+    const done1 = await settled(g.store, r1.id);
+    assert.equal(done1.status, 'completed');
+    assert.equal(g.store.study(study.id).root_run_id, r1.id);
+
+    // Unlock eval.mjs -> bumps protocol_epoch to 2 and clears stale epoch-1 baseline pointers.
+    const patchFile = join(g.root, 'unlock.patch');
+    writeFileSync(patchFile, 'diff --git a/eval.mjs b/eval.mjs\n--- a/eval.mjs\n+++ b/eval.mjs\n@@ -1 +1 @@\n-console.log("eval");\n+console.log("eval-v2");\n');
+    proposeStudyUnlock(g.store, study.id, patchFile, 'Fix eval');
+    const unlocked = approveStudyUnlock(g.store, study.id);
+    assert.equal(unlocked.new_epoch, 2);
+    assert.equal(unlocked.study.root_run_id, null);
+    assert.equal(unlocked.study.baseline_run_ids, null);
+
+    // Launch an epoch-2 run: auto_promote succeeds without cross-epoch deadlock!
+    const r2 = prepareAutonomousRun(g.store, study.id, { name: 'epoch2-cand', seed: 1 });
+    writeFileSync(join(resolve(g.root, r2.worktree_path!), 'train.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "// epoch 2 tweak",
+      "writeFileSync(process.env.MLSTACK_METRICS_JSONL_PATH, JSON.stringify({ name: 'train_loss', value: 0.9, step: 1 }) + '\\n' + JSON.stringify({ name: 'train_loss', value: 0.3, step: 2 }) + '\\n' + JSON.stringify({ name: 'val_acc', value: 0.91, step: 2 }) + '\\n');",
+    ].join('\n') + '\n');
+    launch(g.store, r2.id);
+    const done2 = await settled(g.store, r2.id);
+    assert.equal(done2.status, 'completed');
+    assert.equal(g.store.study(study.id).root_run_id, r2.id);
+    assert.deepEqual(g.store.study(study.id).baseline_run_ids, [r2.id]);
+    assert.equal(findPromotableCandidates(g.store, study.id).length, 0);
+
+    // Verify fresh-turn prompt includes runs_tree, latest_run.diagnostics, latest_run.diff_excerpt, and research_summary.
+    computeAndSaveDiagnostics(g.store, r2.id);
+    const packet = buildStudyStatePacket(g.store, study.id);
+    assert.match(packet.prompt, /## runs_tree/);
+    assert.match(packet.prompt, new RegExp(r2.id));
+    assert.match(packet.prompt, /## latest_run\.diagnostics/);
+    assert.match(packet.prompt, /"loss_slope_overall"/);
+    assert.match(packet.prompt, /## latest_run\.diff_excerpt/);
+    assert.match(packet.prompt, /epoch 2 tweak/);
+    assert.match(packet.prompt, /## research_summary/);
+    assert.match(packet.prompt, /Epoch 1 baseline established/);
+  } finally { g.cleanup(); }
+});
+
+test('store.events({ since_seq }) paginates oldest unseen events in ascending order, and compareRunsStatistical handles corrupt evidence gracefully', () => {
+  const f = fixture();
+  try {
+    const startSeq = f.store.events({ limit: 1 }).at(-1)?.seq ?? 0;
+    for (let i = 1; i <= 10; i++) {
+      f.store.event('test.tick', 'agg-1', { n: i });
+    }
+    // Asking for since_seq = startSeq + 2 with limit = 3 must return events 3, 4, 5 (not 8, 9, 10!).
+    const page1 = f.store.events({ since_seq: startSeq + 2, limit: 3 });
+    assert.deepEqual(page1.map(e => (e.payload as { n: number }).n), [3, 4, 5]);
+    const page2 = f.store.events({ since_seq: page1.at(-1)!.seq, limit: 3 });
+    assert.deepEqual(page2.map(e => (e.payload as { n: number }).n), [6, 7, 8]);
+
+    // Corrupt evidence artifact returns insufficient_information instead of crashing compareRunsStatistical.
+    const r1 = propose(f.store, f.study.id, spec());
+    const r2 = propose(f.store, f.study.id, spec());
+    for (const [run, val] of [[r1, 0.7], [r2, 0.8]] as const) {
+      run.status = 'completed';
+      f.store.put('runs', run);
+      mkdirSync(runDirectory(f.store, run.id), { recursive: true });
+      writeFileSync(join(runDirectory(f.store, run.id), 'metrics.json'), JSON.stringify({ schema_version: 1, metrics: [{ name: 'accuracy', value: val, step: 1 }] }));
+      ingest(f.store, run.id);
+    }
+    const savedR2 = f.store.run(r2.id);
+    writeFileSync(resolve(f.root, savedR2.metrics_evidence!.artifact), '{"corrupted":true}');
+    const cmp = compareRunsStatistical(f.store, [r1.id], [r2.id]);
+    assert.equal(cmp.compatibility, 'insufficient_information');
+    assert.ok(cmp.reasons.some(r => /unreadable|changed/i.test(r)));
+  } finally { f.cleanup(); }
+});
+
+test('concurrent mlctl run launch on the same autonomous worktree run serializes cleanly and returns one job', async () => {
+  const g = gitBench();
+  try {
+    writeFileSync(join(g.root, 'train.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.env.MLSTACK_METRICS_JSONL_PATH, JSON.stringify({ name: 'val_acc', value: 0.85, step: 1 }) + '\\n');",
+    ].join('\n') + '\n');
+    execFileSync('git', ['add', 'train.mjs'], { cwd: g.root, stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('git', ['commit', '-m', 'train script'], { cwd: g.root, stdio: ['ignore', 'pipe', 'pipe'] });
+
+    const study = createAutonomousStudy(g.store, {
+      title: 'Concurrent Launch', hypothesis: 'Single job on race',
+      command_template: [process.execPath, 'train.mjs'],
+      metric: 'val_acc', direction: 'maximize',
+      protocol: { dataset: 'd1', split: 'val', evaluation: 'top1' },
+      immutable_paths: ['eval.mjs'], mutable_paths: ['train.mjs'],
+      max_runs: 3, max_wall_time_sec: 30, max_total_wall_time_sec: 90,
+    });
+    approveAutonomousStudy(g.store, study.id);
+    const run = prepareAutonomousRun(g.store, study.id, { name: 'race-run', seed: 1 });
+    writeFileSync(join(resolve(g.root, run.worktree_path!), 'train.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "// concurrent edit",
+      "writeFileSync(process.env.MLSTACK_METRICS_JSONL_PATH, JSON.stringify({ name: 'val_acc', value: 0.86, step: 1 }) + '\\n');",
+    ].join('\n') + '\n');
+
+    const spawnLaunch = () => new Promise<{ code: number | null; stdout: string; stderr: string }>(res => {
+      const child = spawn(process.execPath, [resolve('dist/mlctl.js'), 'run', 'launch', run.id, '--project', g.root, '--json'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, MLSTACK_PYTHON: '/nonexistent/mlstack-review-tests' },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d.toString(); });
+      child.stderr.on('data', d => { stderr += d.toString(); });
+      child.on('close', code => res({ code, stdout, stderr }));
+    });
+
+    const [a, b] = await Promise.all([spawnLaunch(), spawnLaunch()]);
+    assert.equal(a.code, 0, `launch A failed: ${a.stderr}`);
+    assert.equal(b.code, 0, `launch B failed: ${b.stderr}`);
+    const jobA = (JSON.parse(a.stdout.trim()) as { job: { id: string } }).job.id;
+    const jobB = (JSON.parse(b.stdout.trim()) as { job: { id: string } }).job.id;
+    assert.equal(jobA, jobB);
+    const done = await settled(g.store, run.id);
+    assert.equal(done.status, 'completed');
+  } finally { g.cleanup(); }
+});
+
+test('OOM watchdog triggers on error lines mentioning batch_size=/step= and ignores stderr OOM once metrics advance', () => {
+  // 1. Fatal OOM line containing batch_size= and step= on the same line must still trigger cuda_oom.
+  const idleFatal = createIdleTracker(0);
+  const fatal = evaluateTier1Watchdogs({
+    elapsedSec: 15, timeoutSec: 600, nowMs: 15_000,
+    logTail: 'RuntimeError: CUDA out of memory at step=1 (batch_size=128). Tried to allocate 4 GiB',
+    rawMetricsJsonl: '', gpuSample: null, cpuTicks: 100, outputBytes: 200, hasStepOne: true, idle: idleFatal,
+  });
+  assert.equal(fatal?.code, 'cuda_oom');
+
+  // 2. OOM on stderr followed by a newer metric step logged in metrics.jsonl (with timestamp > stderrMtimeMs) is treated as recovered.
+  const idleRec = createIdleTracker(0);
+  const recoveredByTs = evaluateTier1Watchdogs({
+    elapsedSec: 25, timeoutSec: 600, nowMs: 25_000,
+    logTail: 'epoch=1\nRuntimeError: CUDA out of memory',
+    stdoutTail: 'epoch=1\n',
+    stderrTail: 'RuntimeError: CUDA out of memory\n',
+    stderrMtimeMs: 10_000,
+    rawMetricsJsonl: '{"name":"train_loss","value":0.4,"step":2,"timestamp":12000}\n',
+    gpuSample: null, cpuTicks: 150, outputBytes: 300, hasStepOne: true, idle: idleRec,
+  });
+  assert.equal(recoveredByTs, null);
+
+  // 3. OOM first observed at step=1, then subsequent poll sees step=2 in metrics.jsonl -> recovered.
+  const idleStep = createIdleTracker(0);
+  const firstPoll = evaluateTier1Watchdogs({
+    elapsedSec: 20, timeoutSec: 600, nowMs: 20_000,
+    logTail: 'RuntimeError: CUDA out of memory',
+    stderrTail: 'RuntimeError: CUDA out of memory\n',
+    rawMetricsJsonl: '{"name":"train_loss","value":0.8,"step":1}\n',
+    gpuSample: null, cpuTicks: 120, outputBytes: 200, hasStepOne: true, idle: idleStep,
+  });
+  assert.equal(firstPoll?.code, 'cuda_oom');
+  const secondPoll = evaluateTier1Watchdogs({
+    elapsedSec: 25, timeoutSec: 600, nowMs: 25_000,
+    logTail: 'RuntimeError: CUDA out of memory',
+    stderrTail: 'RuntimeError: CUDA out of memory\n',
+    rawMetricsJsonl: '{"name":"train_loss","value":0.8,"step":1}\n{"name":"train_loss","value":0.6,"step":2}\n',
+    gpuSample: null, cpuTicks: 140, outputBytes: 260, hasStepOne: true, idle: idleStep,
+  });
+  assert.equal(secondPoll, null);
 });
