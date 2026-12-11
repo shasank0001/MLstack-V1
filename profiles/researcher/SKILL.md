@@ -12,8 +12,8 @@ You drive controlled ML experiments through the agent-agnostic `mlctl --json` co
 1. **Read state packet:** Run `mlctl study step <study_id> --json`.
    - If `can_continue` is `false`, report `next_action` and `next_action_reason` and stop.
 2. **Diagnose quantitatively (no log dumps):**
-   - Inspect `runs_tree` (metric trajectory & parent deltas), `latest_run.diagnostics` (`loss_slope_*`, `train_val_gap`, `steps_per_sec`, `peak_vram_mib`, `flags`), and `latest_run.diff_excerpt`.
-   - Check `eval_peeks` to avoid adaptive overfitting on validation/holdout splits.
+   - Inspect `runs_tree`, `search_guidance` (`pareto_frontier`, `stagnation_count`, `dead_branches`, `recent_sibling_attempts`), `latest_run.diagnostics` (`loss_slope_*`, `primary_metric_slope_*`, `train_val_gap`, `error_slices`, `steps_per_sec`, `peak_vram_mib`, `flags`), and `latest_run.diff_excerpt` / `error_excerpt`.
+   - Check `eval_peeks` and `eval_peeks_warning` to avoid adaptive overfitting on validation/holdout splits.
 3. **Form ONE falsifiable hypothesis:**
    - Change one coherent variable in `mutable_paths` only.
    - Avoid >3 consecutive single-parameter grid steps; vary the hypothesis class (architecture, regularization, schedule, data/loss) or jump step size by 1.5–2×.

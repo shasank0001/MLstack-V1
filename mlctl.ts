@@ -30,6 +30,7 @@ import {
 } from './src/study.js';
 import { applyRetentionPolicy } from './src/retention.js';
 import { buildStudyStatePacket } from './src/study-driver.js';
+import { writeStudyReportHtml } from './src/report.js';
 import { listProfiles, loadProfile } from './src/profile.js';
 import { inspectDataset } from './src/dataset-inspect.js';
 import { buildRunTree, compareRunsStatistical, runMutableDiffVsParent, type AggregationPoint } from './src/compare.js';
@@ -62,6 +63,7 @@ Commands (read-only commands read .mlstack/ledger.db directly in WAL mode):
   mlctl study promote <study_id> --runs <id1,id2,...> [--baseline <id1,...>] [--dry-run]
   mlctl study prune <study_id> [--keep-top-k <k>] [--dry-run]
   mlctl study step <study_id> [--prompt]
+  mlctl study report <study_id> [--out <file.html>]
   mlctl profile show [name]
   mlctl profile list
   mlctl dataset inspect <path> [--label <col>] [--no-cache]  (alias: mlctl inspect <path>)
@@ -215,7 +217,7 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
     cmd === 'logs' ||
     cmd === 'events' ||
     (cmd === 'sink' && (sub === 'list' || sub === 'status')) ||
-    (cmd === 'study' && (sub === 'list' || sub === 'show' || sub === 'step' || sub === 'candidates' || (sub === 'prune' && values['dry-run']) || (sub === 'promote' && values['dry-run']))) ||
+    (cmd === 'study' && (sub === 'list' || sub === 'show' || sub === 'step' || sub === 'candidates' || sub === 'report' || (sub === 'prune' && values['dry-run']) || (sub === 'promote' && values['dry-run']))) ||
     (cmd === 'run' && (sub === 'show' || sub === 'wait'));
 
   const store = new Store(root, { readOnly: isReadOnlyCommand });
@@ -367,6 +369,11 @@ export async function runMlctl(argv: string[], options: MlctlOptions = {}): Prom
             const packet = buildStudyStatePacket(store, studyId);
             if (values.prompt) return { code: 0, output: { study_id: studyId, iteration: packet.iteration, can_continue: packet.can_continue, next_action: packet.next_action, prompt: packet.prompt } };
             return { code: 0, output: packet };
+          }
+          case 'report': {
+            const studyId = required(arg3 ?? values.study, '<study_id>');
+            const res = writeStudyReportHtml(store, studyId, values.out ? resolve(values.out) : undefined);
+            return { code: 0, output: res };
           }
           default:
             throw new Error(`Unknown study subcommand: ${sub ?? '(none)'}`);

@@ -1,9 +1,46 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store, now } from './store.js';
 import { metricPoints, runDirectory } from './core.js';
 import { computeStepsPerSec } from './watchdogs.js';
-import type { MetricPoint, RunDiagnostics, TelemetrySummary } from './types.js';
+import type { ErrorSliceEntry, ErrorSlicesSummary, MetricPoint, RunDiagnostics, TelemetrySummary } from './types.js';
+
+const MAX_ERROR_SLICES_BYTES = 16 * 1024;
+
+function loadErrorSlices(runDir: string, direction: 'maximize' | 'minimize'): ErrorSlicesSummary | null {
+  const filePath = join(runDir, 'eval_slices.json');
+  if (!existsSync(filePath)) return null;
+  try {
+    if (statSync(filePath).size > MAX_ERROR_SLICES_BYTES) return null;
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as { schema_version?: number; slices?: unknown[] };
+    if (!raw || raw.schema_version !== 1 || !Array.isArray(raw.slices)) return null;
+    const slices: ErrorSliceEntry[] = [];
+    for (const item of raw.slices.slice(0, 64)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.slice !== 'string' || !obj.slice.trim() || typeof obj.metric !== 'string' || !obj.metric.trim()) continue;
+      if (typeof obj.value !== 'number' || !Number.isFinite(obj.value)) continue;
+      if (typeof obj.count !== 'number' || !Number.isInteger(obj.count) || obj.count < 0) continue;
+      const entry: ErrorSliceEntry = {
+        slice: obj.slice.slice(0, 80),
+        metric: obj.metric.slice(0, 80),
+        value: Math.round(obj.value * 1e6) / 1e6,
+        count: obj.count,
+        ...(Array.isArray(obj.worst_examples)
+          ? { worst_examples: obj.worst_examples.slice(0, 5).map(x => String(x).slice(0, 120)) }
+          : {}),
+      };
+      slices.push(entry);
+    }
+    if (slices.length === 0) return null;
+    const worst = [...slices]
+      .sort((a, b) => (direction === 'maximize' ? a.value - b.value : b.value - a.value))
+      .slice(0, 3);
+    return { schema_version: 1, slices, worst_slices: worst, source_path: 'eval_slices.json' };
+  } catch {
+    return null;
+  }
+}
 
 function linearSlope(points: MetricPoint[]): number | null {
   if (points.length < 2) return null;
@@ -136,6 +173,9 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
     flags.push('process_failed');
   }
 
+  const errorSlices = loadErrorSlices(dir, run.spec.direction);
+  if (errorSlices) flags.push('has_error_slices');
+
   const diagnostics: RunDiagnostics = {
     schema_version: 1,
     run_id: runId,
@@ -156,6 +196,7 @@ export function computeAndSaveDiagnostics(store: Store, runId: string): RunDiagn
     peak_vram_mib: telemetry?.peak_vram_mib ?? null,
     mean_gpu_util_pct: telemetry?.mean_gpu_util_pct ?? null,
     watchdog_trigger: job?.watchdog_trigger ?? null,
+    ...(errorSlices ? { error_slices: errorSlices } : {}),
     flags,
   };
 

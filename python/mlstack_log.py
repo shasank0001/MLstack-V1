@@ -35,3 +35,30 @@ def log(step: int, metrics: dict | None = None, *, path: str | None = None, **kw
     with open(target, "a", encoding="utf-8") as fh:
         fh.writelines(lines)
         fh.flush()
+
+
+def log_slices(slices: list[dict], *, path: str | None = None) -> None:
+    """Write bounded per-slice evaluation diagnostics (`eval_slices.json`, max 16 KiB)."""
+    target = path or os.environ.get("MLSTACK_ERROR_SLICES_PATH", "eval_slices.json")
+    cleaned: list[dict] = []
+    for item in slices[:64]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("slice", "")).strip()
+        metric = str(item.get("metric", "")).strip()
+        val = float(item.get("value"))
+        count = int(item.get("count", 0))
+        if not name or not metric or not math.isfinite(val) or count < 0:
+            continue
+        entry: dict = {"slice": name[:80], "metric": metric[:80], "value": val, "count": count}
+        worst = item.get("worst_examples")
+        if isinstance(worst, list):
+            entry["worst_examples"] = [str(x)[:120] for x in worst[:5]]
+        cleaned.append(entry)
+    payload = json.dumps({"schema_version": 1, "slices": cleaned}, indent=2)
+    if len(payload.encode("utf-8")) > 16384:
+        raise ValueError("eval_slices.json payload exceeds 16 KiB limit")
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
