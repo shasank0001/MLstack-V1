@@ -3,10 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep, isAbsolute } from 'node:path';
 import { Store, id, now } from './store.js';
-import { metricPoints } from './core.js';
+import { finalPrimaryMetric } from './core.js';
 import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
 import {
-  assertCleanGitRepo,
   createRunWorktree,
   createStudyBaseRef,
   gitIgnoredEntries,
@@ -561,43 +560,11 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
   const config = study.config!;
 
   const command = input.command ?? config.command_template;
-  if (!arraysEqual(command, config.command_template)) {
-    throw new Error('Autonomous run command must match the approved study command_template');
-  }
   const evalCommand = input.eval_command ?? config.eval_command_template;
-  if (config.eval_command_template) {
-    if (!evalCommand || !arraysEqual(evalCommand, config.eval_command_template)) {
-      throw new Error('Autonomous run eval_command must match the approved study eval_command_template');
-    }
-  } else if (input.eval_command !== undefined) {
-    throw new Error('Autonomous study does not approve an eval_command');
-  }
   const timeoutSec = input.timeout_seconds ?? config.max_wall_time_sec;
-  if (timeoutSec > config.max_wall_time_sec) {
-    throw new Error(`Run timeout_seconds (${timeoutSec}s) exceeds study max_wall_time_sec (${config.max_wall_time_sec}s)`);
-  }
   const metric = input.metric ?? config.metric;
   const direction = input.direction ?? config.direction;
   const protocol = input.protocol ?? config.protocol;
-  if (config.metric && metric !== config.metric) {
-    throw new Error(`Autonomous run metric (${metric}) must match approved study metric (${config.metric})`);
-  }
-  if (config.direction && direction !== config.direction) {
-    throw new Error(`Autonomous run direction (${direction}) must match approved study direction (${config.direction})`);
-  }
-  if (config.protocol && protocol) {
-    for (const field of ['dataset', 'split', 'evaluation'] as const) {
-      if (protocol[field] !== config.protocol[field]) {
-        throw new Error(`Autonomous run protocol.${field} (${protocol[field]}) must match approved study protocol.${field} (${config.protocol[field]})`);
-      }
-    }
-  }
-  if (input.metrics_file) {
-    const cleanMf = validateRelativeWorktreePath(input.metrics_file);
-    if (pathMatchesTier(cleanMf, config.mutable_paths) || pathMatchesTier(cleanMf, config.immutable_paths)) {
-      throw new Error(`Autonomous run metrics_file cannot reside inside mutable_paths or immutable_paths: ${cleanMf}`);
-    }
-  }
 
   const currentEpoch = study.protocol_epoch ?? 1;
   const parentId = input.parent_run_id ?? input.baseline_run_id ?? study.root_run_id ?? null;
@@ -643,6 +610,7 @@ export function prepareAutonomousRun(store: Store, studyId: string, input: Parti
     mlflow: null,
     mlflow_error: null,
   };
+  assertAutonomousRunMatchesStudy(study, draftRun);
 
   const wt = createRunWorktree(store, draftRun, {
     baseRef,
@@ -1033,16 +1001,6 @@ export interface PromotableCandidate {
   required_seeds: number;
 }
 
-function finalRunMetricValue(store: Store, run: Run): number | null {
-  if (run.ingestion !== 'complete') return null;
-  try {
-    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
-    return pts.at(-1)?.value ?? null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Find current-epoch, unpromoted `source_digest` groups that satisfy `evaluatePromotionGate`
  * (meeting `promote_after_seeds` distinct seeds and beating the current baseline), sorted best-first.
@@ -1068,7 +1026,7 @@ export function findPromotableCandidates(store: Store, studyId: string): Promota
 
   const byDigest = new Map<string, { run: Run; val: number }[]>();
   for (const run of runs) {
-    const val = finalRunMetricValue(store, run);
+    const val = finalPrimaryMetric(store, run);
     if (val === null) continue;
     const digest = run.provenance!.source_digest;
     const bucket = byDigest.get(digest) ?? [];
@@ -1104,5 +1062,3 @@ export function findPromotableCandidates(store: Store, studyId: string): Promota
   candidates.sort((a, b) => (a.direction === 'maximize' ? b.mean_value - a.mean_value : a.mean_value - b.mean_value));
   return candidates;
 }
-
-export { assertCleanGitRepo };

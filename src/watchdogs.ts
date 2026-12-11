@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -28,19 +28,6 @@ function parseGpuCsv(out: string): GpuSample | null {
     if (Number.isFinite(cap)) totalCap += cap!;
   }
   return { gpu_util_pct: maxUtil, vram_used_mib: totalUsed, vram_total_mib: totalCap };
-}
-
-export function sampleGpuTelemetry(timeoutMs = 800): GpuSample | null {
-  try {
-    const out = execFileSync(
-      'nvidia-smi',
-      ['--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
-      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 16 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    return parseGpuCsv(out);
-  } catch {
-    return null;
-  }
 }
 
 /** Non-blocking GPU telemetry sampler with optional per-process-group compute-app ownership check. */

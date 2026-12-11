@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { Store } from './store.js';
-import { metricPoints, runDirectory } from './core.js';
+import { finalPrimaryMetric, runDirectory } from './core.js';
 import { buildRunTree, type RunTreeNode } from './compare.js';
 import { findPromotableCandidates, studyBudgetUsage, type PromotableCandidate } from './study.js';
 import { readTail } from './evidence.js';
@@ -87,16 +87,6 @@ function readBoundedDiff(store: Store, run: Run, maxBytes: number): string | nul
   if (!patchPath.startsWith(dir + sep) || !existsSync(patchPath)) return null;
   const tail = readTail(patchPath, maxBytes);
   return tail.text || null;
-}
-
-function finalMetricValue(store: Store, run: Run): number | null {
-  if (run.ingestion !== 'complete') return null;
-  try {
-    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
-    return pts.at(-1)?.value ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function renderBoundedRunTree(nodes: RunTreeNode[], maxLines = 30, maxChars = 2400): string {
@@ -266,7 +256,7 @@ export function buildStudyStatePacket(
   // Find best completed run in current protocol_epoch on a consistent (metric, direction) basis.
   const epochCompletedAll = studyRuns
     .filter(r => r.status === 'completed' && (r.protocol_epoch ?? 1) === currentEpoch)
-    .map(r => ({ run: r, val: finalMetricValue(store, r) }))
+    .map(r => ({ run: r, val: finalPrimaryMetric(store, r) }))
     .filter((x): x is { run: Run; val: number } => x.val !== null);
   let bestRun: StudyStatePacket['best_run'] = null;
   if (epochCompletedAll.length > 0) {
@@ -294,7 +284,7 @@ export function buildStudyStatePacket(
     name: latest.spec.name,
     status: latest.status,
     protocol_epoch: latest.protocol_epoch ?? 1,
-    final_value: finalMetricValue(store, latest),
+    final_value: finalPrimaryMetric(store, latest),
     diagnostics: latest.diagnostics ?? null,
     diff_excerpt: readBoundedDiff(store, latest, maxDiffBytes),
   } : null;

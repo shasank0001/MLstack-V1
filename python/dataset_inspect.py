@@ -132,7 +132,6 @@ def summarize_tabular(path: Path, fmt: str, rows_iter, headers, size_bytes: int,
     sample_rows = []
     scanned = 0
     estimated_rows = False
-    est_bytes_per_row = 0
     mem_bytes = 0
 
     for row in rows_iter:

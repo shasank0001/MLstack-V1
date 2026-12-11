@@ -200,8 +200,6 @@ export class ContextMemory {
       forget_policy: 'Deletes the active record and its operation receipts. No correction history is stored. External backups and filesystem snapshots are not erased.',
     };
   }
-  /** Compatibility only: writes are synchronous local transactions, with no pending queue. */
-  async retry() { return this.status(); }
 }
 const services = new WeakMap<Store, ContextMemory>();
 export function getContextMemory(store: Store): ContextMemory {

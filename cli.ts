@@ -2,7 +2,7 @@
 import { AgentSessionRuntime, InteractiveMode, type CreateAgentSessionRuntimeFactory } from '@earendil-works/pi-coding-agent';
 import { createWorkbenchExtension } from './src/terminal-ui.js';
 import { parseArgs } from 'node:util';
-import { readFileSync, existsSync, openSync, readSync, closeSync, statSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
@@ -16,17 +16,16 @@ import { launch, reconcile, stopManagedRun } from './src/supervisor.js';
 import { inspectRuns } from './src/inspection.js';
 import { importMlflow, syncMlflow } from './src/mlflow.js';
 import { captureRunArtifacts } from './src/artifacts.js';
+import { readTail } from './src/evidence.js';
 import { getContextMemory } from './src/memory.js';
 import { researchIndex, exportLegacyResearch } from './src/research.js';
 import { approveWithConfirmation, createWorkbenchAgent, workbenchContext, modelChoices, type Confirm } from './src/agent.js';
 import type { Run, Study } from './src/types.js';
 import { tokenize, parseWorkflow, workflowPrompt, workflowHelp, workflowCompletions, type WorkflowAccess } from './src/workflows.js';
-export { tokenize } from './src/workflows.js';
 
 const options = {
   project: { type: 'string', short: 'p' }, spec: { type: 'string' }, study: { type: 'string' }, title: { type: 'string' },
-  hypothesis: { type: 'string' }, claim: { type: 'string' }, kind: { type: 'string' }, run: { type: 'string', multiple: true },
-  limitations: { type: 'string' }, replacement: { type: 'string' }, uri: { type: 'string' }, 'external-run': { type: 'string' },
+  hypothesis: { type: 'string' }, uri: { type: 'string' }, 'external-run': { type: 'string' },
   metric: { type: 'string' }, direction: { type: 'string' }, dataset: { type: 'string' }, split: { type: 'string' }, evaluation: { type: 'string' },
   model: { type: 'string' }, seconds: { type: 'string' }, fresh: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   scope: { type: 'string' }, key: { type: 'string' }, text: { type: 'string' }, query: { type: 'string' }, refresh: { type: 'boolean' }, plain: { type: 'boolean' },
@@ -80,12 +79,7 @@ function required(value: unknown, label: string): string {
   return value;
 }
 function tail(path: string): string {
-  if (!existsSync(path)) return '(not available yet)';
-  const fd = openSync(path, 'r');
-  try {
-    const size = statSync(path).size; const buffer = Buffer.alloc(Math.min(12000, size));
-    readSync(fd, buffer, 0, buffer.length, Math.max(0, size - buffer.length)); return buffer.toString('utf8');
-  } finally { closeSync(fd); }
+  return existsSync(path) ? readTail(path, 12000).text : '(not available yet)';
 }
 export async function execute(store: Store, args: string[], confirm: Confirm, output?: (text: string) => void): Promise<void> {
   const emit = output ?? ((text: string) => { stdout.write(text); });

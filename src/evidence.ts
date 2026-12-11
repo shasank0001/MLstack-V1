@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { Store, now } from './store.js';
+import { now, type Store } from './store.js';
 import { projectPath } from './provenance.js';
 import type { EvidenceRef } from './types.js';
 

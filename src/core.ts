@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, statSync } from 'node:fs';
-import { join, dirname, relative, resolve, sep } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { captureRunArtifacts, selectedArtifactPath } from './artifacts.js';
 import { Store, id, now } from './store.js';
 import { saveEvidence, readEvidence } from './evidence.js';
-import { provenance, executionDigest, projectPath, validateSpec } from './provenance.js';
+import { provenance, executionDigest, projectPath, runWorkspaceRoot, validateSpec } from './provenance.js';
+export { runWorkspaceRoot } from './provenance.js';
 import type { Study, Run, RunSpec, MetricPoint, MetricsDocument, SplitRole } from './types.js';
 
 export interface ApprovalRequest { kind: 'run' | 'stop' | 'command'; run_id?: string; spec?: RunSpec; command?: string; timeout?: number; }
@@ -73,15 +74,6 @@ export function assertApproval(store: Store, run: Run): void {
   if (executionDigest(run.spec, provenance(store.root, run.spec)) !== run.approval_digest) throw new Error('Source or run specification changed since approval. Approve the run again.');
 }
 export const runDirectory = (store: Store, runId: string) => join(store.state, 'runs', runId);
-export function runWorkspaceRoot(store: Store, run: Run): string {
-  if (!run.worktree_path) return store.root;
-  const resolved = resolve(store.root, run.worktree_path);
-  const allowedBase = join(store.state, 'worktrees') + sep;
-  if (!resolved.startsWith(allowedBase)) {
-    throw new Error(`Worktree path escapes .mlstack/worktrees: ${run.worktree_path}`);
-  }
-  return resolved;
-}
 export function metricsPath(store: Store, run: Run): string {
   const workspace = runWorkspaceRoot(store, run);
   return run.spec.metrics_file ? projectPath(workspace, run.spec.metrics_file) : join(runDirectory(store, run.id), 'metrics.json');
@@ -309,6 +301,15 @@ export function metricPoints(store: Store, run: Run): MetricPoint[] {
   if (run.metrics_evidence) return validateMetrics(readEvidence(store, run.metrics_evidence)).metrics;
   const path = join(runDirectory(store, run.id), 'metrics.snapshot.json');
   return validateMetrics(JSON.parse(readFileSync(path, 'utf8'))).metrics;
+}
+export function finalPrimaryMetric(store: Store, run: Run): number | null {
+  if (run.ingestion !== 'complete') return null;
+  try {
+    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+    return pts.at(-1)?.value ?? null;
+  } catch {
+    return null;
+  }
 }
 export interface Comparison {
   id: string; created_at: string; run_ids: string[]; metric: string;

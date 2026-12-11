@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store } from './store.js';
-import { metricPoints, runDirectory, runWorkspaceRoot } from './core.js';
+import { finalPrimaryMetric, runDirectory, runWorkspaceRoot } from './core.js';
 import { removeRunWorktree } from './worktree.js';
 import type { Run } from './types.js';
 
@@ -31,16 +31,6 @@ function dirBytes(dir: string): number {
     }
   } catch { /* Ignore unreadable directory during scan. */ }
   return total;
-}
-
-function finalPrimaryMetric(store: Store, run: Run): number | null {
-  if (run.ingestion !== 'complete') return null;
-  try {
-    const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
-    return pts.at(-1)?.value ?? null;
-  } catch {
-    return null;
-  }
 }
 
 /**

@@ -158,6 +158,8 @@ export interface Memory {
   status: 'current' | 'tentative' | 'superseded'; superseded_by: string | null; created_at: string;
 }
 
+export const artifactLimits = { files: 32, fileBytes: 64 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 };
+
 export interface CapturedFile { path: string; role: 'specification' | 'log' | 'source' | 'output' | 'metrics' | 'environment'; size_bytes: number; sha256: string; captured_path: string; }
 export interface ArtifactCapture { manifest: string; sha256: string; captured_at: string; status: 'complete' | 'error'; errors: string[]; }
 export interface CaptureManifest { schema_version: 1; run_id: string; captured_at: string; content_digest: string; command: string[]; protocol: Protocol; source: Provenance | null; environment: Record<string, unknown>; files: CapturedFile[]; errors: string[]; }

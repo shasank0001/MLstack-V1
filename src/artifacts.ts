@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, openSync, closeSync, fstatSync, readSync, constants } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { Store, now } from './store.js';
+import { now, type Store } from './store.js';
 import { readEvidence } from './evidence.js';
-import { runWorkspaceRoot } from './core.js';
-import type { Run, ArtifactCapture, CaptureManifest, CapturedFile } from './types.js';
+import { isGpuCapableLauncher, isPythonExecutable, runWorkspaceRoot } from './provenance.js';
+import { artifactLimits, type Run, type ArtifactCapture, type CaptureManifest, type CapturedFile } from './types.js';
 
-export const artifactLimits = { files: 32, fileBytes: 64 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 };
+export { artifactLimits };
 const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 function boundedFile(path: string): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -103,15 +103,12 @@ function probeGpu(timeoutMs: number): {
   }
 }
 
-const ML_LAUNCHERS = new Set(['uv', 'torchrun', 'accelerate', 'conda', 'mamba', 'poetry', 'deepspeed']);
-
 /** Probe GPU/CUDA/driver, workspace lockfiles, and directly approved Python interpreter distributions. */
 export function captureTrainingEnvironment(command: string[], root: string, timeoutMs: number): Record<string, unknown> {
   const lockfiles = probeLockfiles(root);
   const executable = command[0] ?? '';
-  const exeBase = executable.split('/').at(-1) ?? '';
-  const isPython = /^python(?:\d+(?:\.\d+)*)?$/.test(exeBase);
-  const gpu = (isPython || ML_LAUNCHERS.has(exeBase)) ? probeGpu(timeoutMs) : { available: false, driver_version: null, cuda_version: null, devices: [] };
+  const isPython = isPythonExecutable(executable);
+  const gpu = isGpuCapableLauncher(executable) ? probeGpu(timeoutMs) : { available: false, driver_version: null, cuda_version: null, devices: [] };
   const base = {
     command,
     platform: process.platform,

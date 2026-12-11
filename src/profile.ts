@@ -16,9 +16,6 @@ export interface ProfileBundle {
   agents_shim: string;
 }
 
-/** @deprecated Alias retained for v0.8 compatibility; prefer ProfileBundle. */
-export type ResearcherProfileBundle = ProfileBundle;
-
 export function profileDirectory(name: ProfileName): string {
   return fileURLToPath(new URL(`../../profiles/${name}`, import.meta.url));
 }

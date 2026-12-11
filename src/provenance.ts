@@ -1,9 +1,30 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { artifactLimits } from './artifacts.js';
-import type { Provenance, RunSpec } from './types.js';
+import { artifactLimits, type Provenance, type Run, type RunSpec } from './types.js';
+
+export const ML_LAUNCHERS = new Set(['uv', 'torchrun', 'accelerate', 'conda', 'mamba', 'poetry', 'deepspeed']);
+
+export function isPythonExecutable(executable: string): boolean {
+  const exeBase = executable.split('/').at(-1) ?? '';
+  return /^python(?:\d+(?:\.\d+)*)?$/.test(exeBase);
+}
+
+export function isGpuCapableLauncher(executable: string): boolean {
+  const exeBase = executable.split('/').at(-1) ?? '';
+  return isPythonExecutable(executable) || ML_LAUNCHERS.has(exeBase);
+}
+
+export function runWorkspaceRoot(store: { root: string; state: string }, run: Pick<Run, 'worktree_path'>): string {
+  if (!run.worktree_path) return store.root;
+  const resolved = resolve(store.root, run.worktree_path);
+  const allowedBase = join(store.state, 'worktrees') + sep;
+  if (!resolved.startsWith(allowedBase)) {
+    throw new Error(`Worktree path escapes .mlstack/worktrees: ${run.worktree_path}`);
+  }
+  return resolved;
+}
 
 const ignored = new Set(['.mlstack', '.git', 'node_modules', 'dist', '.venv', 'venv', '__pycache__', 'results', 'outputs', 'data', 'datasets', 'checkpoints']);
 const sourceExtensions = new Set(['.py', '.ts', '.js', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.sh', '.ipynb']);

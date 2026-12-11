@@ -34,10 +34,6 @@ export class MlflowTelemetrySink implements TelemetrySink {
 
 const defaultSinks: TelemetrySink[] = [new MlflowTelemetrySink()];
 
-export function registeredTelemetrySinks(): TelemetrySink[] {
-  return [...defaultSinks];
-}
-
 export function registerTelemetrySink(sink: TelemetrySink): void {
   const idx = defaultSinks.findIndex(s => s.name === sink.name);
   if (idx >= 0) defaultSinks[idx] = sink;

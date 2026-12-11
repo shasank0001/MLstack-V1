@@ -30,9 +30,8 @@ import { computeAndSaveDiagnostics } from './diagnostics.js';
 import { applyRetentionPolicy } from './retention.js';
 import { dispatchAsyncSinks } from './telemetry-sink.js';
 import { readTail } from './evidence.js';
+import { isGpuCapableLauncher } from './provenance.js';
 import type { MetricPoint, Run, Study, WatchdogTrigger } from './types.js';
-
-const GPU_CAPABLE_LAUNCHERS = new Set(['uv', 'torchrun', 'accelerate', 'conda', 'mamba', 'poetry', 'deepspeed']);
 
 interface PhaseResult {
   code: number | null;
@@ -74,8 +73,7 @@ async function runPhase(
   const phaseStartMs = Date.now();
   const initialOutBytes = readOutputBytes([stdoutPath, stderrPath, jsonlPath]);
   const idleTracker = createIdleTracker(phaseStartMs, initialOutBytes);
-  const exeBase = (command[0] ?? '').split('/').at(-1) ?? '';
-  const shouldSampleGpu = /^python(?:\d+(?:\.\d+)*)?$/.test(exeBase) || GPU_CAPABLE_LAUNCHERS.has(exeBase);
+  const shouldSampleGpu = isGpuCapableLauncher(command[0] ?? '');
   let lastHeartbeatMs = phaseStartMs;
   let lastWatchdogCheckMs = phaseStartMs;
   let watchdogInFlight = false;
