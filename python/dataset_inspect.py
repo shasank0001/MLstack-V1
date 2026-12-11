@@ -109,9 +109,19 @@ def pick_label_col(headers, label_col, stats):
     return None
 
 
+def select_shown_headers(headers, label_col, max_cols):
+    shown = list(headers[:max_cols])
+    if label_col and label_col in headers and label_col not in shown:
+        if shown:
+            shown[-1] = label_col
+        else:
+            shown.append(label_col)
+    return shown
+
+
 def summarize_tabular(path: Path, fmt: str, rows_iter, headers, size_bytes: int, label_col=None, max_cols=16):
     headers = list(headers)
-    shown_headers = headers[:max_cols]
+    shown_headers = select_shown_headers(headers, label_col, max_cols)
     omitted_cols = max(0, len(headers) - len(shown_headers))
 
     nulls = {h: 0 for h in shown_headers}
@@ -362,7 +372,8 @@ def inspect_parquet(path: Path, size_bytes: int, label_col=None, max_cols=16):
     pf = pq.ParquetFile(path)
     total_rows = pf.metadata.num_rows
     headers = pf.schema_arrow.names
-    table = pf.read_row_group(0) if pf.num_row_groups > 0 else pf.read()
+    shown_headers = select_shown_headers(headers, label_col, max_cols)
+    table = pf.read_row_group(0, columns=shown_headers) if pf.num_row_groups > 0 else pf.read(columns=shown_headers)
     rows = table.slice(0, MAX_SCAN_ROWS).to_pylist()
     res = summarize_tabular(path, "parquet", iter(rows), headers, size_bytes, label_col=label_col, max_cols=max_cols)
     res["rows"] = total_rows

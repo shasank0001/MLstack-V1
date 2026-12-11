@@ -52,6 +52,10 @@ const specSchema = Type.Object({
   name: Type.String(), command: Type.Array(Type.String()), metric: Type.String(), direction: Type.Union([Type.Literal('maximize'), Type.Literal('minimize')]),
   protocol: Type.Object({ dataset: Type.Union([Type.String(), Type.Null()]), split: Type.Union([Type.String(), Type.Null()]), evaluation: Type.Union([Type.String(), Type.Null()]) }),
   timeout_seconds: Type.Integer({ minimum: 1, maximum: 604800 }), seed: Type.Optional(Type.Integer()),
+  eval_command: Type.Optional(Type.Array(Type.String())),
+  parent_run_id: Type.Optional(Type.String()),
+  split_digest: Type.Optional(Type.String()),
+  split_role: Type.Optional(Type.Union([Type.Literal('validation'), Type.Literal('holdout'), Type.Literal('test')])),
   metrics_file: Type.Optional(Type.String()), artifacts: Type.Optional(Type.Array(Type.String(), { maxItems: 32 })), source_files: Type.Optional(Type.Array(Type.String())), baseline_run_id: Type.Optional(Type.String()),
 });
 

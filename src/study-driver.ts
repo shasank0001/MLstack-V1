@@ -99,6 +99,32 @@ function finalMetricValue(store: Store, run: Run): number | null {
   }
 }
 
+function renderBoundedRunTree(nodes: RunTreeNode[], maxLines = 30, maxChars = 2400): string {
+  const out: string[] = [];
+  let chars = 0;
+  let truncated = false;
+  const walk = (list: RunTreeNode[], depth: number) => {
+    for (const node of list) {
+      if (out.length >= maxLines || chars >= maxChars) { truncated = true; return; }
+      const indent = '  '.repeat(Math.min(depth, 6));
+      const val = node.final_value === null ? 'n/a' : String(node.final_value);
+      const delta = node.delta_vs_parent === null ? '' : ` delta=${node.delta_vs_parent >= 0 ? '+' : ''}${Math.round(node.delta_vs_parent * 1e6) / 1e6}`;
+      const flags = node.diagnostics_summary?.flags.length ? ` flags=[${node.diagnostics_summary.flags.join(',')}]` : '';
+      const line = `${indent}- ${node.id} (${node.name}) status=${node.status} epoch=${node.protocol_epoch} ${node.metric}=${val}${delta}${flags}`;
+      out.push(line);
+      chars += line.length + 1;
+      if (node.children.length > 0) walk(node.children, depth + 1);
+    }
+  };
+  walk(nodes, 0);
+  if (truncated) out.push('... [runs_tree truncated]');
+  return out.join('\n');
+}
+
+function truncatePromptBlock(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n... [truncated]` : text;
+}
+
 export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>): string {
   const lines: string[] = [
     `# Autonomous Study Iteration #${packet.iteration} (${packet.study.id})`,
@@ -139,6 +165,36 @@ export function renderFreshTurnPrompt(packet: Omit<StudyStatePacket, 'prompt'>):
   }
   if (packet.eval_peeks.length > 0) {
     lines.push(`Eval peeks: ${packet.eval_peeks.map(p => `${p.dataset_version}/${p.split_role}=${p.peek_count}`).join(', ')}`);
+  }
+  if (packet.runs_tree.length > 0) {
+    lines.push('', '## runs_tree', renderBoundedRunTree(packet.runs_tree));
+  }
+  if (packet.latest_run?.diagnostics) {
+    const d = packet.latest_run.diagnostics;
+    lines.push(
+      '',
+      '## latest_run.diagnostics',
+      JSON.stringify({
+        loss_metric: d.loss_metric,
+        loss_slope_overall: d.loss_slope_overall,
+        loss_slope_early: d.loss_slope_early,
+        loss_slope_late: d.loss_slope_late,
+        train_val_gap: d.train_val_gap,
+        total_steps: d.total_steps,
+        steps_per_sec: d.steps_per_sec,
+        wall_time_sec: d.wall_time_sec,
+        peak_vram_mib: d.peak_vram_mib,
+        mean_gpu_util_pct: d.mean_gpu_util_pct,
+        watchdog_trigger: d.watchdog_trigger,
+        flags: d.flags,
+      }),
+    );
+  }
+  if (packet.latest_run?.diff_excerpt) {
+    lines.push('', '## latest_run.diff_excerpt', '```diff', truncatePromptBlock(packet.latest_run.diff_excerpt, 2400), '```');
+  }
+  if (packet.research_summary) {
+    lines.push('', '## research_summary', truncatePromptBlock(packet.research_summary, 2400));
   }
   lines.push(
     '',

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, existsSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, existsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store, now } from './store.js';
@@ -179,7 +179,19 @@ async function runPhase(
                 telemetry.record(gpuSample);
                 const livePoints = readLiveMetrics(store, run, jsonlPath);
                 const rawJsonl = existsSync(jsonlPath) ? readTail(jsonlPath, 32000).text : '';
-                const logTail = `${readTail(stdoutPath, 4000).text}\n${readTail(stderrPath, 4000).text}`;
+                const stdoutTail = readTail(stdoutPath, 4000).text;
+                const stderrTail = readTail(stderrPath, 4000).text;
+                const logTail = `${stdoutTail}\n${stderrTail}`;
+                let stderrMtimeMs: number | undefined;
+                try { if (existsSync(stderrPath)) stderrMtimeMs = statSync(stderrPath).mtimeMs; } catch { /* Ignore transient stat error. */ }
+                let latestMetricStep: number | null = null;
+                let latestMetricTimestampMs: number | null = null;
+                for (const pt of livePoints) {
+                  if (latestMetricStep === null || pt.step > latestMetricStep) latestMetricStep = pt.step;
+                  if (pt.timestamp !== undefined && (latestMetricTimestampMs === null || pt.timestamp > latestMetricTimestampMs)) {
+                    latestMetricTimestampMs = pt.timestamp;
+                  }
+                }
                 const cpuTicks = child.pid ? readProcessGroupCpuTicks(child.pid) : null;
                 const outputBytes = readOutputBytes([stdoutPath, stderrPath, jsonlPath]);
                 const sampleNowMs = Date.now();
@@ -191,7 +203,12 @@ async function runPhase(
                   timeoutSec: Math.max(1, timeoutSeconds - (phaseStartMs - executionStart) / 1000),
                   nowMs: sampleNowMs,
                   logTail,
+                  stdoutTail,
+                  stderrTail,
+                  stderrMtimeMs,
                   rawMetricsJsonl: rawJsonl,
+                  latestMetricStep,
+                  latestMetricTimestampMs,
                   gpuSample,
                   cpuTicks,
                   outputBytes,
@@ -309,7 +326,9 @@ async function main() {
     if (baseId) {
       try {
         const baseRun = store.run(baseId);
-        if (baseRun.ingestion === 'complete') baselinePoints = metricPoints(store, baseRun);
+        if ((baseRun.protocol_epoch ?? 1) === (run.protocol_epoch ?? 1) && baseRun.ingestion === 'complete') {
+          baselinePoints = metricPoints(store, baseRun);
+        }
       } catch { /* Baseline unavailable. */ }
     }
   }

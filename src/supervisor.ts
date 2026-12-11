@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import { Store, id, now } from './store.js';
@@ -7,68 +7,125 @@ import { assertApproval, ingest, metricsPath, runDirectory } from './core.js';
 import { provenance, executionDigest } from './provenance.js';
 import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, verifyWorktreeLocks } from './study.js';
 import { archiveRunDiff, commitWorktreeSnapshot, gitRefExists } from './worktree.js';
-import { alive } from './process.js';
+import { alive, identity } from './process.js';
 import type { Job, ProcessIdentity } from './types.js';
+
+function isStaleLaunchLock(lockPath: string): boolean {
+  try {
+    const raw = readFileSync(lockPath, 'utf8').trim();
+    if (raw) {
+      const parsed = JSON.parse(raw) as { owner?: ProcessIdentity | null; created_at?: string };
+      if (parsed.owner && typeof parsed.owner.pid === 'number') {
+        return !alive(parsed.owner);
+      }
+      if (parsed.created_at && Date.now() - Date.parse(parsed.created_at) > 60_000) {
+        return true;
+      }
+      return false;
+    }
+    return Date.now() - statSync(lockPath).mtimeMs > 5_000;
+  } catch {
+    try { return Date.now() - statSync(lockPath).mtimeMs > 5_000; }
+    catch { return false; }
+  }
+}
+
+function withLaunchLock<T>(store: Store, runId: string, fn: () => T): T {
+  const dir = runDirectory(store, runId);
+  mkdirSync(dir, { recursive: true });
+  const lockPath = join(dir, '.launch.lock');
+  let lockFd: number | null = null;
+  const deadline = Date.now() + 15_000;
+  while (lockFd === null) {
+    try {
+      lockFd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(lockFd, JSON.stringify({ owner: identity(process.pid), created_at: now() }));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (isStaleLaunchLock(lockPath)) {
+        rmSync(lockPath, { force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for launch lock on ${runId}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    closeSync(lockFd);
+    rmSync(lockPath, { force: true });
+  }
+}
 
 export function launch(store: Store, runId: string): Job {
   const existing = store.jobFor(runId);
   if (existing) return existing;
 
-  // Perform slow git snapshot, diff archiving, and source provenance OUTSIDE SQLite BEGIN IMMEDIATE
-  // so concurrent workers writing 2-5s heartbeats never hit SQLITE_BUSY.
-  const initialRun = store.run(runId);
-  if (initialRun.kind !== 'managed' || initialRun.status !== 'approved') {
-    throw new Error('Approve this managed run before launching it');
-  }
-  const initialStudy = store.study(initialRun.study_id);
-  let preparedDiffStats = initialRun.diff_stats ?? null;
-  let preparedProvenance = initialRun.provenance;
-  let preparedDigest = initialRun.approval_digest;
+  // Serialize per-run prepare + git snapshot + DB insert with an exclusive lockfile so
+  // concurrent launch() calls for the same autonomous run never race on git index.lock or diff.patch,
+  // while keeping slow git work outside SQLite BEGIN IMMEDIATE.
+  const prepared = withLaunchLock(store, runId, () => {
+    const lockedExisting = store.jobFor(runId);
+    if (lockedExisting) return { job: lockedExisting, created: false as const };
 
-  if (initialStudy.mode === 'autonomous') {
-    assertAutonomousStudyReady(store, initialStudy);
-    assertAutonomousRunMatchesStudy(initialStudy, initialRun);
-    if (!initialRun.worktree_path || !initialRun.worktree_branch) {
-      throw new Error('Autonomous runs require an isolated git worktree');
+    const initialRun = store.run(runId);
+    if (initialRun.kind !== 'managed' || initialRun.status !== 'approved') {
+      throw new Error('Approve this managed run before launching it');
     }
-    const wtPath = resolve(store.root, initialRun.worktree_path);
-    if (!existsSync(wtPath)) throw new Error(`Run worktree is missing: ${initialRun.worktree_path}`);
-    const verified = verifyWorktreeLocks(initialStudy, wtPath);
-    let parentRef = initialStudy.base_ref!;
-    if (initialRun.parent_run_id) {
-      const parent = store.run(initialRun.parent_run_id);
-      if ((parent.protocol_epoch ?? 1) === (initialStudy.protocol_epoch ?? 1) && parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
-        parentRef = parent.worktree_branch;
+    const initialStudy = store.study(initialRun.study_id);
+    let preparedDiffStats = initialRun.diff_stats ?? null;
+    let preparedProvenance = initialRun.provenance;
+    let preparedDigest = initialRun.approval_digest;
+
+    if (initialStudy.mode === 'autonomous') {
+      assertAutonomousStudyReady(store, initialStudy);
+      assertAutonomousRunMatchesStudy(initialStudy, initialRun);
+      if (!initialRun.worktree_path || !initialRun.worktree_branch) {
+        throw new Error('Autonomous runs require an isolated git worktree');
       }
+      const wtPath = resolve(store.root, initialRun.worktree_path);
+      if (!existsSync(wtPath)) throw new Error(`Run worktree is missing: ${initialRun.worktree_path}`);
+      const verified = verifyWorktreeLocks(initialStudy, wtPath);
+      let parentRef = initialStudy.base_ref!;
+      if (initialRun.parent_run_id) {
+        const parent = store.run(initialRun.parent_run_id);
+        if ((parent.protocol_epoch ?? 1) === (initialStudy.protocol_epoch ?? 1) && parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+          parentRef = parent.worktree_branch;
+        }
+      }
+      commitWorktreeSnapshot(wtPath, initialRun.id, verified.modified_mutable_files);
+      preparedDiffStats = archiveRunDiff(store, initialRun, parentRef, wtPath);
+      preparedProvenance = provenance(wtPath, initialRun.spec);
+      preparedDigest = executionDigest(initialRun.spec, preparedProvenance);
+    } else {
+      assertApproval(store, initialRun);
     }
-    commitWorktreeSnapshot(wtPath, initialRun.id, verified.modified_mutable_files);
-    preparedDiffStats = archiveRunDiff(store, initialRun, parentRef, wtPath);
-    preparedProvenance = provenance(wtPath, initialRun.spec);
-    preparedDigest = executionDigest(initialRun.spec, preparedProvenance);
-  } else {
-    assertApproval(store, initialRun);
-  }
 
-  const job = store.transaction(() => {
-    const duplicate = store.jobFor(runId);
-    if (duplicate) return duplicate;
-    const run = store.run(runId);
-    if (run.kind !== 'managed' || run.status !== 'approved') throw new Error('Approve this managed run before launching it');
-    const study = store.study(run.study_id);
-    if (study.mode === 'autonomous') {
-      assertAutonomousStudyReady(store, study);
-      assertAutonomousRunMatchesStudy(study, run);
-      run.diff_stats = preparedDiffStats;
-      run.provenance = preparedProvenance;
-      run.approval_digest = preparedDigest;
-    } else if (run.approval_digest !== initialRun.approval_digest) {
-      throw new Error('Run approval changed concurrently; retry launch');
-    }
-    if (existsSync(metricsPath(store, run))) throw new Error('Metrics output already exists. Use a new output path to avoid stale evidence.');
-    const record: Job = { id: id('job'), run_id: runId, status: 'queued', worker: null, child: null, created_at: now(), started_at: null, finished_at: null, heartbeat_at: null, exit_code: null, signal: null, reason: null, cancel_requested: false };
-    store.insertJob(record); run.status = 'active'; store.put('runs', run); store.event('job.queued', record.id, { run_id: runId });
-    return record;
+    const job = store.transaction(() => {
+      const duplicate = store.jobFor(runId);
+      if (duplicate) return duplicate;
+      const run = store.run(runId);
+      if (run.kind !== 'managed' || run.status !== 'approved') throw new Error('Approve this managed run before launching it');
+      const study = store.study(run.study_id);
+      if (study.mode === 'autonomous') {
+        assertAutonomousStudyReady(store, study);
+        assertAutonomousRunMatchesStudy(study, run);
+        run.diff_stats = preparedDiffStats;
+        run.provenance = preparedProvenance;
+        run.approval_digest = preparedDigest;
+      } else if (run.approval_digest !== initialRun.approval_digest) {
+        throw new Error('Run approval changed concurrently; retry launch');
+      }
+      if (existsSync(metricsPath(store, run))) throw new Error('Metrics output already exists. Use a new output path to avoid stale evidence.');
+      const record: Job = { id: id('job'), run_id: runId, status: 'queued', worker: null, child: null, created_at: now(), started_at: null, finished_at: null, heartbeat_at: null, exit_code: null, signal: null, reason: null, cancel_requested: false };
+      store.insertJob(record); run.status = 'active'; store.put('runs', run); store.event('job.queued', record.id, { run_id: runId });
+      return record;
+    });
+    return { job, created: true as const };
   });
+  const job = prepared.job;
+  if (!prepared.created) return job;
   // Multiple clients may race to spawn workers; the worker itself claims the queued job transactionally.
   const dir = runDirectory(store, runId); mkdirSync(dir, { recursive: true });
   const log = openSync(join(dir, 'supervisor.log'), 'a', 0o600);

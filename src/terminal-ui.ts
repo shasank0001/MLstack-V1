@@ -163,6 +163,10 @@ export function createWorkbenchExtension(options: WorkbenchExtensionOptions): Ex
                 output(`Study ${studyId} is ready for iteration #${packet.iteration}, but host mode is ${options.access.mode}. Switch with /ml --act before running an autonomous iteration.\n\n${packet.prompt}`);
                 return;
               }
+              const priorEntries = (ctx as { sessionManager?: { getBranch?: () => unknown[] } }).sessionManager?.getBranch?.() ?? [];
+              if (priorEntries.length > 0) {
+                ctx.ui.notify('Tip: run /new before /study-step --run for a fresh context-reset turn.', 'info');
+              }
               pi.sendUserMessage(packet.prompt, { deliverAs: 'followUp' });
               return;
             }

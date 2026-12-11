@@ -211,12 +211,21 @@ export function createAutonomousStudy(store: Store, input: CreateAutonomousStudy
   if (!Number.isInteger(input.max_total_wall_time_sec) || input.max_total_wall_time_sec < input.max_wall_time_sec) {
     throw new Error('max_total_wall_time_sec must be an integer >= max_wall_time_sec');
   }
+  if (input.keep_top_k !== undefined && (!Number.isInteger(input.keep_top_k) || input.keep_top_k < 1)) {
+    throw new Error(`keep_top_k must be a positive integer (got ${input.keep_top_k})`);
+  }
+  if (input.promote_after_seeds !== undefined && (!Number.isInteger(input.promote_after_seeds) || input.promote_after_seeds < 1)) {
+    throw new Error(`promote_after_seeds must be a positive integer (got ${input.promote_after_seeds})`);
+  }
 
   let adoptedCommit: string | null = null;
   if (input.root_run_id) {
     const baseline = store.run(input.root_run_id);
     if (baseline.status !== 'completed') {
       throw new Error(`Adopted root_run_id must be a completed run (got ${baseline.status})`);
+    }
+    if ((baseline.protocol_epoch ?? 1) !== 1) {
+      throw new Error(`Adopted root_run_id protocol_epoch (${baseline.protocol_epoch ?? 1}) must match initial study protocol_epoch (1)`);
     }
     adoptedCommit = baseline.provenance?.git_commit ?? null;
   }
@@ -828,7 +837,11 @@ export function approveStudyUnlock(store: Store, studyId: string, expected?: Unl
       ) {
         throw new Error('Pending unlock state changed concurrently before approval commit');
       }
+      const previousRootRunId = current.root_run_id ?? null;
+      const previousBaselineRunIds = current.baseline_run_ids ?? null;
       current.protocol_epoch = newEpoch;
+      current.root_run_id = null;
+      current.baseline_run_ids = null;
       current.config!.immutable_digest = newDigest;
       current.config!.approved_at = now();
       current.config!.approval_digest = studyApprovalDigest(current);
@@ -842,6 +855,8 @@ export function approveStudyUnlock(store: Store, studyId: string, expected?: Unl
         new_epoch: newEpoch,
         old_immutable_digest: oldDigest,
         new_immutable_digest: newDigest,
+        previous_root_run_id: previousRootRunId,
+        previous_baseline_run_ids: previousBaselineRunIds,
       });
       return current;
     });
@@ -933,11 +948,15 @@ export function evaluatePromotionGate(
     reasons.push(`Multi-seed confirmation requires ${requiredSeeds} distinct seeds (observed ${distinctSeeds.size})`);
   }
 
+  const implicitBaseIds = study.baseline_run_ids?.length
+    ? [...new Set(study.baseline_run_ids)]
+    : (study.root_run_id ? [study.root_run_id] : []);
   const baseIds = baselineRunIds?.length
     ? [...new Set(baselineRunIds)]
-    : (study.baseline_run_ids?.length
-      ? [...new Set(study.baseline_run_ids)]
-      : (study.root_run_id ? [study.root_run_id] : []));
+    : implicitBaseIds.filter(baseId => {
+        try { return (store.run(baseId).protocol_epoch ?? 1) === currentEpoch; }
+        catch { return false; }
+      });
 
   let delta: number | null = null;
   if (reasons.length === 0 && baseIds.length > 0) {

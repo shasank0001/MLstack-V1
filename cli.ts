@@ -284,10 +284,25 @@ export async function createTerminalRuntime(store: Store, modelName?: string) {
 export async function runPiAutonomousStudy(
   store: Store,
   studyId: string,
-  options: { confirm: Confirm; modelName?: string; maxIterations?: number; agentDir?: string },
+  options: { confirm: Confirm; modelName?: string; maxIterations?: number; agentDir?: string; pollIntervalMs?: number; waitTimeoutMs?: number },
 ) {
+  const pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 500);
+  const waitTimeoutMs = options.waitTimeoutMs ?? 7 * 24 * 60 * 60 * 1000;
   return runAutonomousStudyLoop(store, studyId, {
     maxIterations: options.maxIterations,
+    waitForActiveRuns: async activeRunIds => {
+      const deadline = Date.now() + waitTimeoutMs;
+      while (Date.now() < deadline) {
+        reconcile(store);
+        const stillPending = activeRunIds.some(runId => {
+          const run = store.run(runId);
+          return run.status === 'active' || (run.ingestion === 'pending' && !['proposed', 'approved', 'unknown'].includes(run.status));
+        });
+        if (!stillPending) return;
+        await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+      }
+      throw new Error(`Timed out waiting for active autonomous run(s): ${activeRunIds.join(', ')}`);
+    },
     runIteration: async packet => {
       const access: WorkflowAccess = { mode: 'act' };
       const { session } = await createWorkbenchAgent(store, options.confirm, true, options.modelName, options.agentDir, access);

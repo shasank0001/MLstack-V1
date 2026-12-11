@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { Store } from './store.js';
-import { metricPoints, runDirectory } from './core.js';
+import { metricPoints, runDirectory, runWorkspaceRoot } from './core.js';
 import { removeRunWorktree } from './worktree.js';
 import type { Run } from './types.js';
 
@@ -86,6 +86,7 @@ export function applyRetentionPolicy(
 
   const keepSet = new Set<string>();
   if (study.root_run_id) keepSet.add(study.root_run_id);
+  for (const baseId of study.baseline_run_ids ?? []) keepSet.add(baseId);
   if (latestRun) keepSet.add(latestRun.id);
   for (const id of topKIds) keepSet.add(id);
   for (const run of runs) {
@@ -104,7 +105,7 @@ export function applyRetentionPolicy(
     const dir = runDirectory(store, run.id);
     const ckptDir = join(dir, 'checkpoints');
     const hasCkpt = existsSync(ckptDir) && readdirSync(ckptDir).length > 0;
-    const wtPath = run.worktree_path ? resolve(store.root, run.worktree_path) : null;
+    const wtPath = run.worktree_path ? runWorkspaceRoot(store, run) : null;
     const hasWt = !!(wtPath && existsSync(wtPath));
 
     if (keepSet.has(run.id)) {

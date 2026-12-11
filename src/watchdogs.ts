@@ -178,6 +178,7 @@ export interface IdleTrackerState {
   lastCpuTicks: number | null;
   lastOutputBytes: number;
   seenStepOne: boolean;
+  oomObservedStep?: number | null;
 }
 
 export function createIdleTracker(startMs: number, initialOutputBytes = 0): IdleTrackerState {
@@ -189,7 +190,12 @@ export interface Tier1Input {
   timeoutSec: number;
   nowMs: number;
   logTail: string;
+  stdoutTail?: string;
+  stderrTail?: string;
+  stderrMtimeMs?: number;
   rawMetricsJsonl: string;
+  latestMetricStep?: number | null;
+  latestMetricTimestampMs?: number | null;
   gpuSample: GpuSample | null;
   cpuTicks: number | null;
   outputBytes: number;
@@ -206,7 +212,49 @@ const OOM_PATTERNS = [
   /HIP out of memory/gi,
 ];
 
-const OOM_RECOVERY_PATTERN = /\b(?:recover(?:ed|ing)?|retrying|retry\s+with|reduced?\s+batch|batch_size\s*=|step\s*[=:]\s*\d+)\b/i;
+const OOM_RECOVERY_PATTERN = /\b(?:recover(?:ed|ing)?|retrying|retry\s+with|reduced?\s+batch)\b|^\s*(?:step|epoch|iter)\s*[=:]\s*\d+/mi;
+
+function extractMaxMetricProgress(rawMetricsJsonl: string): { maxStep: number | null; maxTimestampMs: number | null } {
+  let maxStep: number | null = null;
+  let maxTimestampMs: number | null = null;
+  if (!rawMetricsJsonl) return { maxStep, maxTimestampMs };
+  for (const line of rawMetricsJsonl.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      if (typeof parsed.step === 'number' && Number.isSafeInteger(parsed.step) && parsed.step >= 0) {
+        maxStep = maxStep === null ? parsed.step : Math.max(maxStep, parsed.step);
+      }
+      if (typeof parsed.timestamp === 'number' && Number.isSafeInteger(parsed.timestamp) && parsed.timestamp > 0) {
+        maxTimestampMs = maxTimestampMs === null ? parsed.timestamp : Math.max(maxTimestampMs, parsed.timestamp);
+      }
+    } catch { /* Ignore partial/non-JSON lines. */ }
+  }
+  return { maxStep, maxTimestampMs };
+}
+
+function findLastOomMatch(text: string): { matchText: string; afterNewline: string } | null {
+  if (!text) return null;
+  let lastMatchText: string | null = null;
+  let lastMatchEnd = -1;
+  for (const re of OOM_PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const end = m.index + m[0].length;
+      if (end > lastMatchEnd) {
+        lastMatchEnd = end;
+        lastMatchText = m[0];
+      }
+    }
+  }
+  if (lastMatchText === null) return null;
+  const nlIdx = text.indexOf('\n', lastMatchEnd);
+  const afterNewline = nlIdx === -1 ? '' : text.slice(nlIdx + 1);
+  return { matchText: lastMatchText, afterNewline };
+}
 
 const NAN_INF_LOG_PATTERNS = [
   /\b(?:train_|val_|eval_)?loss\s*[=:]\s*(?:nan|inf|-inf)\b/i,
@@ -267,30 +315,35 @@ export function evaluateTier1Watchdogs(input: Tier1Input): WatchdogTrigger | nul
     };
   }
 
-  // 2. CUDA OOM detection (ignores historical OOM lines when logs show explicit recovery/step progress afterwards)
-  if (oomEnabled && input.logTail) {
-    let lastMatchText: string | null = null;
-    let lastMatchEnd = -1;
-    for (const re of OOM_PATTERNS) {
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(input.logTail)) !== null) {
-        const end = m.index + m[0].length;
-        if (end > lastMatchEnd) {
-          lastMatchEnd = end;
-          lastMatchText = m[0];
-        }
+  // 2. CUDA OOM detection: require recovery strictly after a newline following the OOM line
+  //    OR a newer metric step logged in metrics.jsonl after OOM was first observed (handles stderr OOM + stdout/metrics recovery).
+  if (oomEnabled) {
+    const oomMatch = (input.stderrTail !== undefined || input.stdoutTail !== undefined)
+      ? (findLastOomMatch(input.stderrTail ?? '') ?? findLastOomMatch(input.stdoutTail ?? ''))
+      : findLastOomMatch(input.logTail);
+    if (oomMatch !== null) {
+      const parsedProgress = extractMaxMetricProgress(input.rawMetricsJsonl);
+      const currentStep = input.latestMetricStep !== undefined ? input.latestMetricStep : parsedProgress.maxStep;
+      const currentTs = input.latestMetricTimestampMs !== undefined ? input.latestMetricTimestampMs : parsedProgress.maxTimestampMs;
+      const sameStreamRecovered = OOM_RECOVERY_PATTERN.test(oomMatch.afterNewline);
+      const stepAdvancedAfterOom =
+        input.idle.oomObservedStep !== undefined &&
+        currentStep !== null &&
+        (input.idle.oomObservedStep === null || currentStep > input.idle.oomObservedStep);
+      const metricLoggedAfterStderrOom =
+        input.stderrMtimeMs !== undefined &&
+        currentTs !== null &&
+        currentTs > input.stderrMtimeMs;
+      if (input.idle.oomObservedStep === undefined) {
+        input.idle.oomObservedStep = currentStep;
       }
-    }
-    if (lastMatchText !== null) {
-      const trailingLog = input.logTail.slice(lastMatchEnd);
-      if (!OOM_RECOVERY_PATTERN.test(trailingLog)) {
+      if (!sameStreamRecovered && !stepAdvancedAfterOom && !metricLoggedAfterStderrOom) {
         return {
           tier: 1,
           code: 'cuda_oom',
-          reason: `CUDA OOM detected in process logs: ${lastMatchText}`,
+          reason: `CUDA OOM detected in process logs: ${oomMatch.matchText}`,
           triggered_at: now(),
-          evidence: { match: lastMatchText },
+          evidence: { match: oomMatch.matchText },
         };
       }
     }

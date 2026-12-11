@@ -101,7 +101,11 @@ export function runMutableDiffVsParent(store: Store, run: Run): {
     if (run.parent_run_id) {
       try {
         const parent = store.run(run.parent_run_id);
-        if (parent.worktree_branch && gitRefExists(store.root, parent.worktree_branch)) {
+        if (
+          (parent.protocol_epoch ?? 1) === (run.protocol_epoch ?? 1) &&
+          parent.worktree_branch &&
+          gitRefExists(store.root, parent.worktree_branch)
+        ) {
           parentRef = parent.worktree_branch;
         }
       } catch { /* Fall back to study base_ref. */ }
@@ -202,7 +206,14 @@ export function compareRunsStatistical(
   }
 
   const extract = (runs: Run[]) => runs.map(run => {
-    const pts = run.ingestion === 'complete' ? metricPoints(store, run) : [];
+    let pts: MetricPoint[] = [];
+    if (run.ingestion === 'complete') {
+      try { pts = metricPoints(store, run); }
+      catch (error) {
+        missing = true;
+        reasons.push(`Metric evidence unreadable for ${run.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     const value = aggregateMetric(pts, run.spec.metric, run.spec.direction, aggregation);
     if (value === null) { missing = true; reasons.push(`Primary metric unavailable for ${run.id}`); }
     if (run.status !== 'completed') { missing = true; reasons.push(`${run.id} status is ${run.status}`); }

@@ -334,10 +334,13 @@ export class Store {
     if (options.type) { clauses.push('type = ?'); params.push(options.type); }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(500, options.limit ?? 100));
-    const rows = this.db.prepare(`SELECT seq, id, type, aggregate_id, payload, created_at FROM events ${where} ORDER BY seq DESC LIMIT ?`).all(...params, limit) as {
+    const ascending = options.since_seq !== undefined;
+    const order = ascending ? 'ASC' : 'DESC';
+    const rows = this.db.prepare(`SELECT seq, id, type, aggregate_id, payload, created_at FROM events ${where} ORDER BY seq ${order} LIMIT ?`).all(...params, limit) as {
       seq: number; id: string; type: string; aggregate_id: string; payload: string; created_at: string;
     }[];
-    return rows.reverse().map(row => ({ ...row, payload: JSON.parse(row.payload) }));
+    const ordered = ascending ? rows : rows.reverse();
+    return ordered.map(row => ({ ...row, payload: JSON.parse(row.payload) }));
   }
 
   /**
