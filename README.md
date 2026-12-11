@@ -1,26 +1,26 @@
 # MLStack
 
-**Plan, run and compare local ML experiments from your terminal.**
+**An agent-agnostic, local-first ML experiment control plane & autonomous study workbench.**
 
-MLStack is a Linux experiment workbench built on [Pi](https://github.com/earendil-works/pi). It combines an AI coding assistant with approved training jobs, captured experiment evidence and local MLflow tracking. Training continues when you close the chat.
+MLStack gives AI coding agents (Pi, Claude Code, Codex) and ML engineers a disciplined execution layer on Linux: isolated git worktrees, immutable evaluation locks, two-phase `train → eval`, kernel-enforced Linux sandboxing (`bwrap` + `systemd-run`), zero-token GPU/training watchdogs, statistical comparisons, and an offline HTML study report — all backed by SQLite WAL (`ledger.db`) and a zero-LLM CLI (`mlctl --json`).
 
-**v0.5 · Early development · Linux · Node.js 22.19+**
+**v1.2 · Linux · Node.js 22.19+ · SQLite WAL · Pi SDK 1.3.0**
 
-[Quick start](#quick-start) · [Workflows](#workflows) · [Experiment tracking](#experiment-tracking) · [Documentation](#documentation) · [Development](#development)
+[Quick start](#quick-start) · [Control plane (`mlctl`)](#control-plane-mlctl) · [Autonomous studies](#autonomous-studies) · [Interactive Pi UI](#interactive-pi-ui) · [Documentation](#documentation) · [Development](#development)
 
-## What you can do
+## What MLStack Does
 
-- **Define the project:** turn an idea into a measurable goal, baseline and experiment plan.
-- **Work in Pi’s terminal UI:** use its editor, Markdown responses, tool displays and model menus, with MLStack workflows and approval dialogs.
-- **Run approved experiments:** bind approval to the command, specification and source; keep managed jobs running after exit.
-- **Inspect the evidence:** compare compatible metrics, read logs, diagnose failures and capture selected output files.
-- **Keep useful context:** store preferences in scoped local memory and research reasoning in ordinary Markdown.
+- **Agent-agnostic control plane (`mlctl --json`):** Works identically from Pi, Claude Code, Codex, or shell scripts with zero LLM dependencies. Read-only queries read `.mlstack/ledger.db` directly in WAL mode.
+- **Autonomous Study Mode:** Study-level human approval binds a fixed command template, hard run/wall-time caps, `immutable_paths` (SHA-256 + read-only sandbox locks), `mutable_paths`, isolated git worktrees, and symlinked read-only dataset/HF caches.
+- **Anti-reward-hacking & Linux sandboxing:** Two-phase `train → eval` runs evaluation in a separate process with a read-only worktree; `eval_peeks` tracks validation vs. holdout reuse across `protocol_epoch` bumps; `sandbox: "auto"` wraps runs in `bubblewrap` (`--ro-bind / /`, `--unshare-net`, GPU passthrough) + optional `systemd-run --user --scope` cgroups v2.
+- **Zero-token watchdogs & quantitative diagnostics:** Detached per-job supervisors survive chat exit, stream `metrics.jsonl` (`python/mlstack_log.py`), poll GPU utilization/VRAM (honoring `CUDA_VISIBLE_DEVICES` and full descendant process trees), enforce Tier 1/2 watchdogs (NaN/Inf, CUDA OOM, sustained GPU+CPU idle, wall-time, divergence, flatlining, opt-in wall-time baseline & ASHA-lite pruning), and write `diagnostics.json` (slopes, `train_val_gap`, `error_slices`, flags).
+- **Branch-aware search steering & statistical rigor:** `mlctl study step` returns a bounded, context-resetting fresh-turn state packet with windowed `runs_tree`, Pareto frontier, stagnation/dead-branch alerts, recent sibling attempts, crash `stderr` excerpts, and `promotable_candidates`. `mlctl compare` computes deterministic paired/unpaired bootstrap CIs (`n >= 5`), `rliable` Probability of Improvement, paired permutation p-values, and mutable-only diff tie-breakers.
+- **Fast dataset inspection, offline reports & async sinks:** `mlctl dataset inspect <path>` profiles CSV/TSV/JSONL/Parquet in <300 tokens with a 64 KB head+tail hash cache; `mlctl study report <study_id>` exports a self-contained offline HTML5 report with SVG trajectory & Pareto charts; pluggable async sinks ship local **MLflow** and **Hugging Face Trackio**.
+- **Interactive Pi terminal UI (`mlstack chat`):** Embeds Pi 1.3.0 with host-enforced `discuss` / `plan` / `act` modes, 5 core `/ml` workflows, bundled `researcher`, `perf-optimizer`, and `data-curator` profiles, and wakeup notifications.
 
-MLStack provides five core workflow routes, one bundled skill (`ml-research` with six focused references) and nine model tools. It reuses Pi’s coding tools with project and mode checks. There is no embedding model, vector database or memory service to set up.
+## Quick Start
 
-## Quick start
-
-Requires **Linux**, **Node.js 22.19+** and **npm**. Python is needed for MLflow integration; your training project supplies its own ML dependencies.
+Requires **Linux**, **Node.js 22.19+**, and **npm**. Your training project supplies its own ML Python environment; `.venv` is optional for MLflow / Trackio adapters.
 
 ```bash
 git clone https://github.com/shasank0001/MLstack-V1.git
@@ -29,130 +29,96 @@ npm ci --ignore-scripts
 npm run build
 ```
 
-Try a command immediately—no provider key or Python environment required:
+Initialize and inspect a project immediately — no provider key or Python adapter required:
 
 ```bash
-npm start -- --project ./examples/pytorch-project init
-npm start -- --project ./examples/pytorch-project status --json
+node dist/mlctl.js --project ./examples/pytorch-project init --json
+node dist/mlctl.js --project ./examples/pytorch-project status --json
 ```
 
-### Configure chat
-
-Chat uses Pi’s provider credentials and selected model. If Pi is already configured:
-
-```bash
-npm start -- --project ./examples/pytorch-project chat
-```
-
-For a fresh setup, follow [provider configuration](docs/configuration.md). You can also select a model explicitly with `--model PROVIDER/MODEL`. Model availability and free quotas depend on the provider; MLStack reports an unavailable model rather than silently replacing it.
-
-The interface opens in **discuss** mode. Use `/ml` to list workflows, `/mlstack-help` for operations, `/hotkeys` for editor shortcuts and `/exit` to leave. Add `--plain` to use the basic prompt.
-
-To work on another repository, replace `./examples/pytorch-project` with its actual path. Run these commands from the MLStack checkout.
-
-### Enable MLflow
+### Enable Local MLflow (and Optional Trackio)
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r python/requirements.txt
+# Optional second sink:
+# .venv/bin/python -m pip install trackio
 ```
 
-The adapter uses this checkout’s `.venv/bin/python`, or `MLSTACK_PYTHON` if set. Training uses the interpreter in the approved command, independently of the adapter environment.
+Configure project sinks via `.mlstack/sinks.json` (defaults to `["mlflow"]`):
 
-### Try the CPU demo
+```json
+{ "sinks": ["mlflow", "trackio"], "trackio": { "project": "my-ml-project" } }
+```
 
-With PyTorch installed in your training environment:
+### Try the Synthetic CPU Demo
 
 ```bash
 npm run demo
 ```
 
-The demo runs two small synthetic experiments, compares their captured metrics, saves a research note and verifies persistent project context. It makes no AI requests and downloads no dataset. If `python3` does not have PyTorch, set `MLSTACK_TRAIN_PYTHON` to the full path of an interpreter that does. Demo output stays under the ignored `work/demos/` directory.
+Runs two controlled PyTorch CPU experiments, compares captured metrics, saves research notes, and verifies persistent scoped memory (output goes to ignored `work/demos/`). Set `MLSTACK_TRAIN_PYTHON` if `python3` lacks PyTorch.
 
-## Workflows
+## Control Plane (`mlctl`)
 
-Start with a goal, then widen permissions when you are ready:
-
-```text
-/ml define Help me choose a measurable goal and baseline
-/ml onboard Find the training command and metrics format
-/ml --plan experiment Design a controlled learning-rate comparison
-/ml --act experiment Implement the plan and ask before launching
-/ml review What do the captured results support?
-/ml resume Summarize the saved work and the next useful step
-```
-
-| Mode | Agent permissions |
-| --- | --- |
-| Discuss | Read project files, evidence and saved context; explain and propose changes. |
-| Plan | Also save named planning documents, research Markdown and experiment proposals. |
-| Act | Also modify code and request approval for commands, training and cancellation. |
-
-Selecting act mode does **not** approve execution. Explicit operational commands remain user actions with their documented behavior.
-
-Direct commands include `/status`, `/runs`, `/inspect RUN_ID`, `/compare LEFT_ID RIGHT_ID` and `/cancel RUN_ID`. `/new` clears the in-memory conversation while retaining project state and the current mode. See [all workflows and skills](docs/workflows.md).
-
-## Experiment tracking
-
-The managed experiment flow is:
-
-```text
-Study → proposal → approval → detached execution → metrics and artifacts → comparison
-```
-
-Run an example without chat:
+`mlctl` is the canonical CLI for both humans and coding agents:
 
 ```bash
-npm start -- --project ./examples/pytorch-project study \
-  --title "Learning rate" --hypothesis "A controlled learning-rate change may improve validation accuracy"
+# Dataset inspection (<300 tokens, cached)
+node dist/mlctl.js dataset inspect data/train.parquet --label target --json
 
-# Replace STUDY_ID with the ID returned above.
-npm start -- --project ./examples/pytorch-project propose \
-  --study STUDY_ID --spec ./examples/pytorch-project/baseline.json
-
-# Replace RUN_ID with the proposed run ID. This asks for approval.
-npm start -- --project ./examples/pytorch-project run RUN_ID
+# Autonomous study lifecycle
+node dist/mlctl.js study create --title "LR & Arch" --hypothesis "Lower val_loss" --config study.json --json
+node dist/mlctl.js study approve <study_id>          # human TTY confirmation
+node dist/mlctl.js study step <study_id> --json      # fresh-turn bounded state packet
+node dist/mlctl.js run propose --study <study_id> --name "lr-1e3" --parent <base_id> --seed 1 --json
+node dist/mlctl.js run launch <run_id> --json
+node dist/mlctl.js run wait <run_id> --timeout 300 --json
+node dist/mlctl.js compare <base_id> <cand_id> --json
+node dist/mlctl.js study candidates <study_id> --json
+node dist/mlctl.js study promote <study_id> --runs <id1,id2> --json
+node dist/mlctl.js study report <study_id> --out report.html --json
 ```
 
-Commands run as argument arrays. MLStack captures logs and source provenance; structured measurements use the [JSON metrics format](docs/metrics.md). Run specifications can select output artifacts to freeze and publish to local MLflow. Process failure, metric ingestion, capture errors and MLflow publication are reported separately.
+See [mlctl & Autonomous Studies](docs/mlctl.md) for the full command reference, study config schema, sandbox options, and unlock escape hatch.
 
-| Information | Storage |
-| --- | --- |
-| Preferences and important project context | Scoped local SQLite memory; refreshed into chat each turn. |
-| Research reasoning, findings and next steps | Flexible `research/**/*.md` files in the project. |
-| Measurements and selected artifacts | Local MLflow plus immutable capture manifests. |
-| Approvals, jobs and execution state | Project-local `.mlstack/` state. |
+## Autonomous Studies
 
-Approval covers the declared specification and source digest. A source change requires approval again. Captured artifacts support evidence review; a single better score does not establish statistical significance or repeatability.
+1. Lock small evaluation/split scripts in `immutable_paths`; allow edits only in `mutable_paths`.
+2. Each run gets an isolated git worktree under `.mlstack/worktrees/<run_id>` with read-only `symlink_caches` for large datasets/caches.
+3. Under `sandbox: "auto"` (default for autonomous studies), `worker.ts` wraps execution in `bwrap` (`--ro-bind / /`, `--unshare-net`, NVIDIA GPU passthrough) + optional `systemd-run --user --scope` cgroups v2, falling back cleanly with an audit event if `bwrap` is blocked. Set `sandbox.mode: "required"` to fail closed.
+4. If an immutable evaluation script itself has a bug, an agent proposes a patch via `mlctl study propose-unlock`, pausing the study until a human approves via `mlctl study approve-unlock` — applying the patch, bumping `protocol_epoch`, and marking cross-epoch runs `not_directly_comparable`.
+
+## Interactive Pi UI
+
+Open the Pi interactive workbench for human-in-the-loop sessions:
+
+```bash
+npm start -- --project ./examples/pytorch-project chat
+```
+
+Chat opens in read-only **discuss** mode. Use `/ml` for the 5 core routes (`define`, `onboard`, `experiment`, `review`, `resume`), `/ml --plan` or `/ml --act` to change host-enforced tool permissions, `/study-step`, `/study-approve`, `/study-unlock`, `/runs-tree`, and `/skill:researcher` / `/skill:perf-optimizer` / `/skill:data-curator`. See [Terminal interface](docs/terminal-ui.md) and [Provider configuration](docs/configuration.md).
 
 ## Documentation
 
 | Guide | Contents |
 | --- | --- |
-| [Provider configuration](docs/configuration.md) | Credentials, model selection and startup troubleshooting. |
-| [Terminal interface](docs/terminal-ui.md) | Pi UI commands, fresh conversations and interface boundaries. |
-| [Workflows and skills](docs/workflows.md) | Modes, five core routes and the bundled research playbook. |
-| [Metrics format](docs/metrics.md) | JSON measurement contract and schema. |
-| [Artifacts and MLflow](docs/artifacts.md) | Capture limits, integrity checks, imports and publication retries. |
-| [Memory and research](docs/memory.md) | User/project scopes, corrections, forgetting and research files. |
-| [Validation](docs/validation.md) | Recorded checks, live workflow results and known limitations. |
-| [Project plan](plan.md) | Current progress and roadmap. |
-
-## Current scope
-
-MLStack is an early local prototype. Commands run with your machine permissions; its approval and path checks are **not a security sandbox**. There are no hard CPU/GPU/memory quotas, distributed execution, autonomous sweeps or automatic checkpoint/reboot recovery.
-
-The chat history stays in memory. Native Pi shell shortcuts and session import/branching are disabled to preserve the managed execution and project boundaries. Generated scientific explanations still need review. See [validation](docs/validation.md) for the evidence behind the current release.
-
-This repository is public and currently has no project license, as chosen by the maintainer.
+| [mlctl & Autonomous Studies](docs/mlctl.md) | Canonical `mlctl --json` CLI, autonomous study config, sandbox, watchdogs, search steering, reports, sinks |
+| [Metrics & Error Slices](docs/metrics.md) | `metrics.jsonl` streaming, `mlstack_log.py`, `metrics.json`, `eval_slices.json`, statistical comparison |
+| [Artifacts & Telemetry](docs/artifacts.md) | Immutable capture manifests, GPU/CUDA/lockfile env probing, MLflow & Trackio sinks |
+| [Terminal Interface](docs/terminal-ui.md) | Pi InteractiveMode commands, slash commands, wakeup notifications |
+| [Workflows & Skills](docs/workflows.md) | `discuss`/`plan`/`act` modes, 5 `/ml` routes, bundled skills & profiles |
+| [Memory & Research](docs/memory.md) | Scoped local SQLite preferences (`user`/`project`) and freeform `research/**/*.md` |
+| [Provider Configuration](docs/configuration.md) | Credentials, model selection, and startup troubleshooting |
+| [Validation](docs/validation.md) | Deterministic suites, RTX 5060 GPU benchmark evidence, and known limitations |
+| [Project Plan](plan.md) | Roadmap from v0.1 through v1.2 and deferred v2.0 scale-out scope |
 
 ## Development
 
 ```bash
-npm run check
-npm test
+npm run check          # TypeScript strict type-check (tsc --noEmit)
+npm test               # Build + full deterministic test suite (no AI calls)
+npm run build          # Compile TypeScript to dist/
 ```
 
-Tests build the TypeScript source and exercise permissions, memory, metrics, managed processes, artifacts and the actual Pi SDK lifecycle. They make no AI generation calls. MLflow integration tests run when the adapter environment is available and otherwise report explicit skips. The latest recorded v0.5 run passed 85 tests; see the validation guide for dates and scope.
-
-Live agent and skill evaluations are optional, require a configured provider/model and may consume provider quota. See [CONTRIBUTING.md](CONTRIBUTING.md) for development commands and repository layout.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for repository layout, MLflow test setup, and optional live evaluations. This repository currently has no project license, as chosen by the maintainer.

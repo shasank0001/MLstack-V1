@@ -1,6 +1,6 @@
 # MLStack — project plan and progress
 
-Status: **v1.0 — Complete Single-Machine ML Experiment Control Plane & Autonomous Study Loop complete** (109/109 passing tests, 0 skipped; RTX 5060 GPU autonomous study demo + offline-replayable ledger bundle verified). Last updated: 10 December 2026.
+Status: **v1.2 — Hardened Single-Machine Control Plane, Linux Sandbox, Branch-Aware Search Steering & Offline Reports complete** (121/121 passing tests, 0 skipped; RTX 5060 live GPU sandbox + adversarial soak + 25-run overnight autonomous study verified). Last updated: 11 December 2026.
 
 This is the persistent project tracker for MLStack. Update it as the project develops: keep the roadmap, decisions, completed work, current focus, verification results, and remaining work in one place. A written implementation is not considered validated until its behavior has been checked.
 
@@ -339,8 +339,15 @@ Published repository: https://github.com/shasank0001/MLstack-V1 — public, defa
   - Multi-seed winner (`run-4fdaa4c9-33b` seed 42 & `run-f5f7b087-851` seed 43 via `MLSTACK_SEED`): identical `source_digest`, mean `val_loss = 1.746485` (`delta = -0.702747` vs baseline), promoted via `mlctl study promote`, `eval_peeks = 3`.
   - Retention & offline replay: `mlctl study prune` reclaimed losing/killed worktrees after archiving `diff.patch`, `metrics.snapshot.json`, and `diagnostics.json`; `work/demo-bundle-v10/.mlstack/ledger.db` (104 KB) replays offline via read-only WAL `mlctl status`, `runs tree`, `study step`, and `compare`.
 
+### v1.0.1 → v1.2 — Pre-v2 Hardening, Linux Sandboxing, v2 Seams & Agent Research Intelligence (Completed 11 December 2026)
+
+- [x] **Security & audit hardening:** TOCTOU pre-confirmation binding on `mlctl run approve`, `study approve`, and `study approve-unlock`; human TTY gate on `mlctl cancel --orphan`; post-unlock epoch-2 baseline reset; ascending `events({ since_seq })` pagination; `inspectDataset` post-`realpath` `.mlstack` exclusion + `maxColumns` cache key + wide `--label` preservation; concurrent `.launch.lock`; zero circular ESM imports.
+- [x] **v1.0.1 Watchdogs, Diagnostics & Docs Sync:** Per-metric `computeStepsPerSec`, `CUDA_VISIBLE_DEVICES` & descendant process-tree GPU/CPU telemetry, `primary_metric_slope_*` for maximize metrics, multi-seed `tie_breaker_diff`, failure `error_excerpt` forensics in `StudyStatePacket`, and full `README.md` + `docs/` sync (including `docs/mlctl.md`).
+- [x] **v1.1 Scale, Linux Sandbox, v2 Seams & CLI Parity:** `ledger.db` schema v3 with JSON expression indexes & `migrations` table, cached `summary_metrics` on `Run`, `ExecutionBackend` seam (`src/backend.ts`), `events.seq` multi-consumer wakeup cursor + `wakeups.jsonl` rotation, `sandbox.mode: "auto" | "required" | "off"` (`bwrap` read-only `/` + `--unshare-net` + read-only `immutable_paths`/`eval` + GPU passthrough + `systemd-run --user --scope` cgroups v2), config-driven async `TelemetrySink` registry (MLflow + Hugging Face Trackio), and canonical `mlctl` lifecycle commands (`init`, `reconcile`, `study stop|complete|resume|candidates|report`, `run wait`, `sink list|status|retry`, `dataset inspect`).
+- [x] **v1.2 Search Steering, Statistical Rigor, Error Slices & Reports:** Windowed `runs_tree` for 100+ run studies, zero-token `search_guidance` (`stagnation_count`, `pareto_frontier`, `dead_branches`, `recent_sibling_attempts`, `eval_peeks_warning`, `duplicate_digest_warning`), `rliable` `probability_of_improvement`, exact/MC `paired_permutation_p_value`, optional `promote_require_ci` gate, wall-time-aligned baseline pruning + ASHA-lite rungs, bounded `error_slices` (`mlstack_log.log_slices`), and self-contained offline HTML5 `mlctl study report` with inline SVG trajectory & Pareto charts.
+
 ### v2.0 — Remote Compute & Parallel Multi-Agent Studies (Deferred)
 
-- [ ] Zero-setup SSH runner for throwaway cloud GPUs.
-- [ ] Parallel multi-agent study scheduler (concurrent worktree/GPU allocation) and `mlstackd` coordinator daemon.
-- [ ] Persistent `mlworker`, Tailscale / `ssh -R`, HTTP `git bundle` transport, offline replay, W&B/Trackio sinks (v1.1+), and `error_slices`.
+- [ ] Zero-setup SSH runner for throwaway cloud GPUs (plugging into `ExecutionBackend`).
+- [ ] Parallel multi-agent study scheduler (concurrent worktree/GPU allocation via `Job.device_ids` / `lease`) and `mlstackd` coordinator daemon.
+- [ ] Persistent `mlworker`, Tailscale / `ssh -R`, HTTP `git bundle` transport, offline replay, and W&B sink.

@@ -29,14 +29,16 @@ The optional synthetic CPU demo also needs a training interpreter with PyTorch. 
 ## Repository layout
 
 ```text
-cli.ts                    CLI and Pi terminal runtime
-src/                      Agent policy, execution, evidence, memory and storage
-python/                   MLflow adapter and pinned requirements
-skills/                   Two bundled skills and on-demand references
+cli.ts                    Pi interactive terminal UI and legacy CLI
+mlctl.ts                  Canonical agent-agnostic control plane CLI (--json)
+src/                      Control plane, ledger, sandboxing, watchdogs, diagnostics, stats, reports, Pi agent
+python/                   MLflow & Trackio adapters, dataset_inspect.py, mlstack_log.py, pinned requirements
+skills/ml-research/       Bundled entry skill and 6 on-demand workflow references
+profiles/                 Declarative agent profiles (researcher, perf-optimizer, data-curator)
 examples/pytorch-project/ Synthetic CPU training example and run specifications
 test/                     Unit, regression and integration tests
 scripts/                  Optional live agent and skill evaluators
-docs/                     Guides, design notes and validation summaries
+docs/                     Guides, contracts, design notes and validation summaries
 plan.md                   Persistent project progress and roadmap
 ```
 

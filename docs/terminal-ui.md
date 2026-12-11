@@ -1,6 +1,6 @@
 # Terminal interface
 
-MLStack 0.5 embeds Pi 1.3.0's public `InteractiveMode`. It reuses Pi's editor, Markdown and tool rendering, completion, shortcuts, model selection and authentication menus. A trusted inline extension adds MLStack branding, the mode indicator, workflow routing, operational commands, refreshed memory context and native approval dialogs. No Pi source fork or extra UI dependency is required.
+MLStack embeds Pi 1.3.0's public `InteractiveMode`. It reuses Pi's editor, Markdown and tool rendering, completion, shortcuts, model selection and authentication menus. A trusted inline extension adds MLStack branding, the mode indicator, workflow routing, operational commands, refreshed memory context, `.mlstack/wakeups.jsonl` notifications, and native approval dialogs. No Pi source fork or extra UI dependency is required.
 
 From the MLStack repository:
 
@@ -14,7 +14,8 @@ Use Pi's configured model, or append `--model PROVIDER/MODEL`. The requested mod
 Useful commands:
 
 - `/ml` lists workflows; `/ml --discuss`, `/ml --plan` and `/ml --act` change agent permissions.
-- `/mlstack-help` lists direct operations, including `/status`, `/runs`, `/inspect`, `/compare` and `/cancel`.
+- `/mlstack-help` lists direct operations, including `/status`, `/runs`, `/runs-tree`, `/inspect`, `/compare`, `/cancel`, `/study-approve`, `/study-unlock`, and `/study-step [--run]`.
+- `/skill:researcher`, `/skill:perf-optimizer`, and `/skill:data-curator` load the bundled declarative profiles.
 - `/hotkeys` shows Pi's keyboard shortcuts.
 - `/new` clears the conversation while retaining the current mode and project state.
 - `/exit` or `/quit` leaves the interface. Approved managed training jobs continue.

@@ -1,6 +1,6 @@
 # Preferences, project context and research
 
-MLStack 0.4 keeps three kinds of knowledge separate: small lasting preferences/context in SQLite, research in ordinary Markdown, and experiment measurements/artifacts in MLflow with local immutable captures. The new preference store uses Node's built-in SQLite; it has no memory-framework dependency, embedding model, vector database or generation call.
+MLStack keeps three kinds of knowledge separate: small lasting preferences/context in SQLite (`context.sqlite`), research in ordinary Markdown (`research/**/*.md`), and experiment measurements/artifacts in `ledger.db` + async telemetry sinks (MLflow / Trackio). The preference store uses Node's built-in SQLite with zero memory-framework, embedding, or vector DB dependencies.
 
 ## Save or correct a preference
 
@@ -72,6 +72,6 @@ npm start -- --project /path/to/project export-research
 
 The explicit exporter copies legacy structured records and `.mlstack/project.md` / `.mlstack/research.md` into `research/legacy/`. It retains source IDs, correction links, limitations, evidence links and original records. Those exported headings are a migration format, not a rule for future research files.
 
-Repeating export leaves unchanged documents alone and preserves edited generated files. Changed legacy source receives a distinct digest-suffixed filename. Nothing is automatically promoted into preference memory. Legacy `remember`, `recall` and `supersede` commands remain available for archive compatibility; the old `research_memory` model tool is replaced by `memory`.
+Repeating export leaves unchanged documents alone and preserves edited generated files. Changed legacy source receives a distinct digest-suffixed filename. Nothing is automatically promoted into preference memory. The `memory` model tool replaces earlier legacy research memory tools, and `.mlstack/ledger.db` automatically runs a one-time export before migrating from legacy `state.sqlite`.
 
 Workbench conversations remain in memory during the application session. `/new` clears that conversation; saved preferences, research files and jobs remain. `/ml resume` reconstructs context from these sources and experiment records, rather than restoring an unsaved transcript.

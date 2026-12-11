@@ -1,6 +1,25 @@
-# JSON metrics contract
+# Metrics, Streaming JSONL & Error Slices Contract
 
-The initial adapter reads one complete JSON document after the process exits. It does not parse arbitrary console messages or continuously ingest partially written files.
+MLStack supports both **live streaming `metrics.jsonl`** (recommended for watchdogs and real-time progress) and **post-exit `metrics.json`** (backward-compatible).
+
+## Live Streaming (`metrics.jsonl` + `mlstack_log.py`)
+
+For 3-line Python onboarding, MLStack adds `python/` to `PYTHONPATH` and exports `MLSTACK_RUN_ID`, `MLSTACK_PHASE` (`train` or `eval`), `MLSTACK_SEED`, `MLSTACK_METRICS_JSONL_PATH`, `MLSTACK_METRICS_PATH`, `MLSTACK_OUTPUT_DIR`, `MLSTACK_CHECKPOINT_DIR`, and `MLSTACK_ERROR_SLICES_PATH`:
+
+```python
+from mlstack_log import log, log_slices
+log(step=step, train_loss=float(loss), val_loss=float(val_loss))
+log_slices([{"slice": "class_rare", "metric": "val_acc", "value": 0.42, "count": 18, "worst_examples": ["id_42"]}])
+```
+
+- Each JSONL line is either `{"name": "...", "value": 0.5, "step": 1, "timestamp": ...}` or `{"step": 1, "metrics": {"train_loss": 0.5}}`.
+- In two-phase `train → eval` autonomous runs, `train` writes to `train.metrics.jsonl` and cannot supply or overwrite the primary metric written by the isolated `eval` phase.
+- `eval_slices.json` is capped at 16 KiB; `diagnostics.json` surfaces the top 3 worst slices into `StudyStatePacket`.
+- `eval_peeks` in `.mlstack/ledger.db` tracks evaluation split reuse keyed to `(dataset_version, split_digest, split_role)` across `protocol_epoch` bumps.
+
+## Post-Exit JSON (`metrics.json`)
+
+Post-exit JSON remains fully supported and validated against `metrics.schema.json`:
 
 ```json
 {
