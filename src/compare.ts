@@ -322,15 +322,19 @@ export interface RunTreeNode {
 }
 
 export function buildRunTree(store: Store, studyId?: string): RunTreeNode[] {
-  const runs = store.list<Run>('runs').filter(r => !studyId || r.study_id === studyId);
+  const runs = studyId ? store.runsForStudy(studyId) : store.list<Run>('runs');
   const valueMap = new Map<string, number | null>();
   for (const run of runs) {
     let val: number | null = null;
     if (run.ingestion === 'complete') {
-      try {
-        const pts = metricPoints(store, run);
-        val = aggregateMetric(pts, run.spec.metric, run.spec.direction, 'final');
-      } catch { val = null; }
+      if (run.summary_metrics && run.summary_metrics.primary_final !== undefined) {
+        val = run.summary_metrics.primary_final;
+      } else {
+        try {
+          const pts = metricPoints(store, run);
+          val = aggregateMetric(pts, run.spec.metric, run.spec.direction, 'final');
+        } catch { val = null; }
+      }
     }
     valueMap.set(run.id, val);
   }

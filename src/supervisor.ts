@@ -8,7 +8,44 @@ import { provenance, executionDigest } from './provenance.js';
 import { assertAutonomousRunMatchesStudy, assertAutonomousStudyReady, verifyWorktreeLocks } from './study.js';
 import { archiveRunDiff, commitWorktreeSnapshot, gitRefExists } from './worktree.js';
 import { alive, identity } from './process.js';
+import { localNodeId, visibleDeviceIds, type ExecutionBackend } from './backend.js';
 import type { Job, ProcessIdentity } from './types.js';
+
+export const localPosixBackend: ExecutionBackend = {
+  name: 'local',
+  nodeId: localNodeId(),
+  spawnWorker(store: Store, runId: string, job: Job): void {
+    const dir = runDirectory(store, runId); mkdirSync(dir, { recursive: true });
+    const log = openSync(join(dir, 'supervisor.log'), 'a', 0o600);
+    try {
+      const child = spawn(process.execPath, [fileURLToPath(new URL('./worker.js', import.meta.url)), store.root, job.id], { detached: true, stdio: ['ignore', log, log], cwd: store.root });
+      child.on('error', error => {
+        try {
+          store.transaction(() => {
+            const current = store.job(job.id);
+            if (current.status !== 'queued') return;
+            current.status = 'failed'; current.reason = `Supervisor launch failed: ${error.message}`; current.finished_at = now();
+            const run = store.run(runId); run.status = 'failed'; store.putJob(current); store.put('runs', run); store.event('job.failed', job.id, { reason: current.reason });
+          });
+        } catch { /* A closed client database will be reconciled on the next open. */ }
+      });
+      child.unref();
+    } finally { closeSync(log); }
+  },
+  isJobAlive(job: Job): boolean {
+    return alive(job.worker);
+  },
+  reconcileJob(store: Store, job: Job): Job | null {
+    if (!['queued', 'starting', 'running'].includes(job.status)) return null;
+    if (job.status === 'queued' && Date.now() - Date.parse(job.created_at) < 15000) return null;
+    if (job.backend && job.backend !== 'local') return null;
+    if (alive(job.worker)) return null;
+    job.status = 'unreconciled';
+    job.reason = alive(job.child) ? 'Supervisor is missing but the recorded child is alive; manual inspection required.' : 'No live supervisor identity could be verified. Outcome is unknown; no automatic relaunch.';
+    const run = store.run(job.run_id); run.status = 'unknown'; store.putJob(job); store.put('runs', run); store.event('job.unreconciled', job.id, { reason: job.reason });
+    return job;
+  },
+};
 
 function isStaleLaunchLock(lockPath: string): boolean {
   try {
@@ -118,8 +155,14 @@ export function launch(store: Store, runId: string): Job {
         throw new Error('Run approval changed concurrently; retry launch');
       }
       if (existsSync(metricsPath(store, run))) throw new Error('Metrics output already exists. Use a new output path to avoid stale evidence.');
-      const record: Job = { id: id('job'), run_id: runId, status: 'queued', worker: null, child: null, created_at: now(), started_at: null, finished_at: null, heartbeat_at: null, exit_code: null, signal: null, reason: null, cancel_requested: false };
-      store.insertJob(record); run.status = 'active'; store.put('runs', run); store.event('job.queued', record.id, { run_id: runId });
+      const record: Job = {
+        id: id('job'), run_id: runId, status: 'queued', worker: null, child: null, created_at: now(),
+        started_at: null, finished_at: null, heartbeat_at: null, exit_code: null, signal: null, reason: null, cancel_requested: false,
+        backend: localPosixBackend.name,
+        node_id: localPosixBackend.nodeId,
+        device_ids: visibleDeviceIds(),
+      };
+      store.insertJob(record); run.status = 'active'; store.put('runs', run); store.event('job.queued', record.id, { run_id: runId, backend: record.backend, node_id: record.node_id });
       return record;
     });
     return { job, created: true as const };
@@ -127,34 +170,14 @@ export function launch(store: Store, runId: string): Job {
   const job = prepared.job;
   if (!prepared.created) return job;
   // Multiple clients may race to spawn workers; the worker itself claims the queued job transactionally.
-  const dir = runDirectory(store, runId); mkdirSync(dir, { recursive: true });
-  const log = openSync(join(dir, 'supervisor.log'), 'a', 0o600);
-  try {
-    const child = spawn(process.execPath, [fileURLToPath(new URL('./worker.js', import.meta.url)), store.root, job.id], { detached: true, stdio: ['ignore', log, log], cwd: store.root });
-    child.on('error', error => {
-      try {
-        store.transaction(() => {
-          const current = store.job(job.id);
-          if (current.status !== 'queued') return;
-          current.status = 'failed'; current.reason = `Supervisor launch failed: ${error.message}`; current.finished_at = now();
-          const run = store.run(runId); run.status = 'failed'; store.putJob(current); store.put('runs', run); store.event('job.failed', job.id, { reason: current.reason });
-        });
-      } catch { /* A closed client database will be reconciled on the next open. */ }
-    });
-    child.unref();
-  } finally { closeSync(log); }
+  localPosixBackend.spawnWorker(store, runId, job);
   return job;
 }
-export function reconcile(store: Store): Job[] {
+export function reconcile(store: Store, backend: ExecutionBackend = localPosixBackend): Job[] {
   return store.transaction(() => {
     for (const original of store.list<Job>('jobs')) {
       const job = store.job(original.id);
-      if (!['queued', 'starting', 'running'].includes(job.status)) continue;
-      if (job.status === 'queued' && Date.now() - Date.parse(job.created_at) < 15000) continue;
-      if (alive(job.worker)) continue;
-      job.status = 'unreconciled';
-      job.reason = alive(job.child) ? 'Supervisor is missing but the recorded child is alive; manual inspection required.' : 'No live supervisor identity could be verified. Outcome is unknown; no automatic relaunch.';
-      const run = store.run(job.run_id); run.status = 'unknown'; store.putJob(job); store.put('runs', run); store.event('job.unreconciled', job.id, { reason: job.reason });
+      backend.reconcileJob(store, job);
     }
     return store.list<Job>('jobs');
   });

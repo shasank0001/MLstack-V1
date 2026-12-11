@@ -267,13 +267,36 @@ export function ingest(store: Store, runId: string): { status: string; points: n
     }
     const doc = validateMetrics({ schema_version: 1, metrics: [...merged.values()] });
     const sourceLabel = sources.join(' + ');
+    const primaryPts = doc.metrics.filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
+    const primaryFinal = primaryPts.at(-1)?.value ?? null;
+    const primaryBest = primaryPts.length > 0
+      ? (run.spec.direction === 'maximize'
+        ? Math.max(...primaryPts.map(p => p.value))
+        : Math.min(...primaryPts.map(p => p.value)))
+      : null;
+    const jobForSummary = store.jobFor(run.id);
+    let wallSecSummary: number | null = jobForSummary?.telemetry?.wall_time_sec ?? null;
+    if (wallSecSummary === null && jobForSummary?.started_at && jobForSummary.finished_at) {
+      const sMs = Date.parse(jobForSummary.started_at);
+      const eMs = Date.parse(jobForSummary.finished_at);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+        wallSecSummary = Math.round(((eMs - sMs) / 1000) * 100) / 100;
+      }
+    }
 
     writeFileSync(join(dir, 'metrics.snapshot.json'), JSON.stringify(doc, null, 2));
     const evidence = saveEvidence(store, run.id, 'metrics', doc);
     store.transaction(() => {
       const current = store.run(run.id);
       if (current.mlflow && current.metrics_evidence?.sha256 !== evidence.sha256) current.mlflow_error = 'Metric evidence changed; sync MLflow to publish the latest revision';
-      current.metrics_evidence = evidence; current.ingestion = 'complete'; current.ingestion_error = null;
+      current.metrics_evidence = evidence;
+      current.ingestion = 'complete';
+      current.ingestion_error = null;
+      current.summary_metrics = {
+        primary_final: primaryFinal,
+        primary_best: primaryBest,
+        wall_time_sec: wallSecSummary,
+      };
       store.put('runs', current); store.event('metrics.ingested', run.id, { points: doc.metrics.length, source: sourceLabel });
       const datasetVersion = current.spec.protocol.dataset;
       const splitDigest = current.spec.split_digest ?? current.spec.protocol.split;
@@ -304,6 +327,9 @@ export function metricPoints(store: Store, run: Run): MetricPoint[] {
 }
 export function finalPrimaryMetric(store: Store, run: Run): number | null {
   if (run.ingestion !== 'complete') return null;
+  if (run.summary_metrics && run.summary_metrics.primary_final !== undefined) {
+    return run.summary_metrics.primary_final;
+  }
   try {
     const pts = metricPoints(store, run).filter(p => p.name === run.spec.metric).sort((a, b) => a.step - b.step);
     return pts.at(-1)?.value ?? null;

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { now } from './store.js';
@@ -623,9 +623,19 @@ export function evaluateTier2Watchdogs(input: Tier2Input): WatchdogTrigger | nul
   return null;
 }
 
-/** Append compact wakeup notification to `.mlstack/wakeups.jsonl` for Pi UI / external listeners. */
+const MAX_WAKEUPS_BYTES = 1024 * 1024;
+const KEEP_WAKEUPS_BYTES = 256 * 1024;
+
+/** Append compact wakeup notification to `.mlstack/wakeups.jsonl` for Pi UI / external listeners (auto-rotates >1 MiB). */
 export function appendWakeup(stateDir: string, entry: Record<string, unknown>): void {
   try {
-    appendFileSync(join(stateDir, 'wakeups.jsonl'), JSON.stringify({ timestamp: now(), ...entry }) + '\n', { mode: 0o600 });
+    const filePath = join(stateDir, 'wakeups.jsonl');
+    if (existsSync(filePath) && statSync(filePath).size > MAX_WAKEUPS_BYTES) {
+      const raw = readFileSync(filePath, 'utf8');
+      const tailSlice = raw.slice(-KEEP_WAKEUPS_BYTES);
+      const nl = tailSlice.indexOf('\n');
+      writeFileSync(filePath, nl >= 0 ? tailSlice.slice(nl + 1) : '', { mode: 0o600 });
+    }
+    appendFileSync(filePath, JSON.stringify({ timestamp: now(), ...entry }) + '\n', { mode: 0o600 });
   } catch { /* Best-effort wakeup logging. */ }
 }

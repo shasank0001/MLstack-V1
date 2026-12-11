@@ -41,8 +41,50 @@ const SCHEMA_V2 = `
     last_peeked_at TEXT NOT NULL,
     run_ids TEXT NOT NULL DEFAULT '[]'
   );
+  CREATE TABLE IF NOT EXISTS migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+  );
   INSERT OR IGNORE INTO meta VALUES ('schema_version', '2');
 `;
+
+const SCHEMA_V3_INDEXES = `
+  CREATE INDEX IF NOT EXISTS idx_runs_study_id ON runs(json_extract(data, '$.study_id'));
+  CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(json_extract(data, '$.status'));
+  CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(json_extract(data, '$.parent_run_id'));
+  CREATE INDEX IF NOT EXISTS idx_runs_epoch ON runs(json_extract(data, '$.protocol_epoch'));
+  CREATE INDEX IF NOT EXISTS idx_runs_source_digest ON runs(json_extract(data, '$.provenance.source_digest'));
+  CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(json_extract(data, '$.status'));
+  CREATE INDEX IF NOT EXISTS idx_events_agg_seq ON events(aggregate_id, seq);
+  CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(type, seq);
+`;
+
+const CURRENT_SCHEMA_VERSION = 3;
+const READABLE_SCHEMA_VERSIONS = new Set(['2', '3']);
+
+function applyLedgerMigrations(db: DatabaseSync): void {
+  const versionRow = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined;
+  const current = Number(versionRow?.value ?? '0');
+  if (!Number.isInteger(current) || current < 2 || current > CURRENT_SCHEMA_VERSION) {
+    throw new Error(`Unsupported ledger schema version ${versionRow?.value ?? 'unknown'}`);
+  }
+  if (current < 3) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(SCHEMA_V3_INDEXES);
+      db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3')").run();
+      db.prepare('INSERT OR IGNORE INTO migrations(version, name, applied_at) VALUES (3, ?, ?)').run('v3_json_indexes_and_migrations_table', now());
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  } else {
+    // Ensure indexes exist even if opened on an already-v3 ledger.
+    db.exec(SCHEMA_V3_INDEXES);
+  }
+}
 
 export function evalSplitKey(datasetVersion: string, splitDigest: string, splitRole: SplitRole): string {
   return createHash('sha256').update(JSON.stringify([datasetVersion, splitDigest, splitRole])).digest('hex');
@@ -253,7 +295,7 @@ export class Store {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true });
       this.db.exec('PRAGMA busy_timeout=10000;');
       const version = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined;
-      if (version?.value !== '2') {
+      if (!version || !READABLE_SCHEMA_VERSIONS.has(version.value)) {
         this.db.close();
         throw new Error(`Unsupported ledger schema version ${version?.value ?? 'unknown'}`);
       }
@@ -279,8 +321,12 @@ export class Store {
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
     this.db.exec(SCHEMA_V2);
-    const version = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string };
-    if (version.value !== '2') { this.db.close(); throw new Error(`Unsupported ledger schema version ${version.value}`); }
+    try {
+      applyLedgerMigrations(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     this.db.prepare("INSERT OR IGNORE INTO meta(key,value) VALUES ('project',?)").run(JSON.stringify({ id: id('project'), name: basename(this.root), root_at_creation: this.root, created_at: now() }));
     this.project = JSON.parse((this.db.prepare("SELECT value FROM meta WHERE key='project'").get() as { value: string }).value) as Project;
     if (!existsSync(join(this.state, '.gitignore'))) writeFileSync(join(this.state, '.gitignore'), '*\n!.gitignore\n');
@@ -305,6 +351,16 @@ export class Store {
   }
   list<T>(table: Table): T[] {
     return (this.db.prepare(`SELECT data FROM ${table} ORDER BY rowid`).all() as { data: string }[]).map(row => JSON.parse(row.data) as T);
+  }
+  runsForStudy(studyId: string): Run[] {
+    return (this.db.prepare("SELECT data FROM runs WHERE json_extract(data, '$.study_id') = ? ORDER BY rowid").all(studyId) as { data: string }[]).map(row => JSON.parse(row.data) as Run);
+  }
+  activeRunsForStudy(studyId: string): Run[] {
+    return (this.db.prepare("SELECT data FROM runs WHERE json_extract(data, '$.study_id') = ? AND json_extract(data, '$.status') = 'active' ORDER BY rowid").all(studyId) as { data: string }[]).map(row => JSON.parse(row.data) as Run);
+  }
+  latestEventSeq(): number {
+    const row = this.db.prepare('SELECT MAX(seq) AS max_seq FROM events').get() as { max_seq: number | null } | undefined;
+    return row?.max_seq ?? 0;
   }
   put(table: Exclude<Table, 'jobs'>, record: { id: string }): void {
     this.assertWritable();

@@ -30,6 +30,40 @@ export interface WatchdogConfig {
   enable_baseline_pruning?: boolean;    // opt-in 25% baseline pruning (default false)
   prune_after_fraction?: number;        // default 0.25
   prune_margin_fraction?: number;       // default 0.25
+  baseline_prune_align?: 'step' | 'wall_time'; // default 'step'
+  asha_rungs?: number[];                // opt-in wall-time budget fractions e.g. [0.25, 0.5]
+}
+export interface SandboxConfig {
+  mode?: 'auto' | 'required' | 'off';   // default 'auto' for autonomous studies
+  allow_network?: boolean;              // default false (--unshare-net)
+  memory_max?: string;                  // e.g. '16G' (systemd-run cgroups v2)
+  cpu_quota?: string;                   // e.g. '800%'
+  tasks_max?: number;                   // default 512
+}
+export interface SandboxExecutionInfo {
+  requested_mode: 'auto' | 'required' | 'off';
+  effective_mode: 'bwrap+systemd' | 'bwrap' | 'systemd' | 'none';
+  network_isolated: boolean;
+  cgroups_applied: boolean;
+  fallback_reason?: string | null;
+}
+export interface ErrorSliceEntry {
+  slice: string;
+  metric: string;
+  value: number;
+  count: number;
+  worst_examples?: string[];
+}
+export interface ErrorSlicesSummary {
+  schema_version: 1;
+  slices: ErrorSliceEntry[];
+  worst_slices: ErrorSliceEntry[];
+  source_path: string;
+}
+export interface RunSummaryMetrics {
+  primary_final: number | null;
+  primary_best: number | null;
+  wall_time_sec: number | null;
 }
 export interface WatchdogTrigger {
   tier: 1 | 2;
@@ -68,6 +102,7 @@ export interface RunDiagnostics {
   peak_vram_mib: number | null;
   mean_gpu_util_pct: number | null;
   watchdog_trigger: WatchdogTrigger | null;
+  error_slices?: ErrorSlicesSummary | null;
   flags: string[];
 }
 export interface AutonomousStudyConfig {
@@ -85,9 +120,14 @@ export interface AutonomousStudyConfig {
   max_wall_time_sec: number;
   max_total_wall_time_sec: number;
   promote_after_seeds?: number;
+  promote_require_ci?: boolean;
   keep_top_k?: number;
   auto_prune?: boolean;
   auto_promote?: boolean;
+  warn_eval_peeks?: number;
+  max_concurrent_runs?: number;
+  sandbox?: SandboxConfig;
+  sinks?: string[];
   watchdogs?: WatchdogConfig;
   approved_at: string | null;
   approval_digest: string | null;
@@ -127,6 +167,7 @@ export interface Run {
   worktree_path?: string | null;
   protocol_epoch?: number;
   diff_stats?: DiffStats | null;
+  summary_metrics?: RunSummaryMetrics | null;
   diagnostics?: RunDiagnostics | null;
   metrics_evidence?: EvidenceRef;
   capture?: ArtifactCapture;
@@ -152,6 +193,11 @@ export interface Job {
   exit_code: number | null; signal: string | null; reason: string | null; cancel_requested: boolean;
   telemetry?: TelemetrySummary | null;
   watchdog_trigger?: WatchdogTrigger | null;
+  backend?: 'local' | 'ssh';
+  node_id?: string | null;
+  device_ids?: string[] | null;
+  sandbox?: SandboxExecutionInfo | null;
+  lease?: { owner: string; expires_at: string } | null;
 }
 export interface MetricPoint { name: string; value: number; step: number; timestamp?: number; }
 export interface MetricsDocument { schema_version: 1; metrics: MetricPoint[]; }

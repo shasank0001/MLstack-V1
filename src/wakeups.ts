@@ -1,7 +1,9 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import type { EventRecord, Store } from './store.js';
 
 export interface WakeupEvent {
+  seq?: number;
   timestamp: string;
   event: string;
   run_id?: string;
@@ -12,6 +14,57 @@ export interface WakeupEvent {
   code?: string;
   reason?: string;
   flags?: string[];
+}
+
+export interface EventWakeupReadResult {
+  events: WakeupEvent[];
+  nextSeq: number;
+}
+
+/**
+ * Multi-consumer, SQLite-backed wakeup cursor over `events.seq`.
+ * Enables concurrent local/remote watchers in v1.1+/v2 without byte-offset file contention.
+ */
+export function readEventWakeups(store: Store, sinceSeq: number, limit = 100): EventWakeupReadResult {
+  const rows: EventRecord[] = store.events({ since_seq: sinceSeq, limit });
+  if (rows.length === 0) return { events: [], nextSeq: sinceSeq };
+  const events: WakeupEvent[] = [];
+  for (const row of rows) {
+    const p = (row.payload && typeof row.payload === 'object' ? row.payload : {}) as Record<string, unknown>;
+    if (row.type === 'watchdog.triggered') {
+      events.push({
+        seq: row.seq,
+        timestamp: row.created_at,
+        event: 'watchdog.triggered',
+        run_id: typeof p.run_id === 'string' ? p.run_id : row.aggregate_id,
+        tier: p.tier === 1 || p.tier === 2 ? p.tier : 1,
+        code: typeof p.code === 'string' ? p.code : undefined,
+        reason: typeof p.reason === 'string' ? p.reason : undefined,
+      });
+    } else if (row.type === 'job.exited' || row.type === 'job.failed') {
+      const wd = p.watchdog_trigger as { tier?: 1 | 2; code?: string; reason?: string } | null | undefined;
+      events.push({
+        seq: row.seq,
+        timestamp: row.created_at,
+        event: 'run.settled',
+        job_id: row.aggregate_id,
+        run_id: typeof p.run_id === 'string' ? p.run_id : undefined,
+        status: row.type === 'job.failed' ? 'failed' : (p.code === 0 ? 'completed' : 'failed'),
+        reason: typeof p.reason === 'string' ? p.reason : undefined,
+        flags: wd?.code ? [`watchdog:${wd.code}`] : undefined,
+      });
+    } else if (row.type === 'study.candidate_promoted' || row.type === 'study.unlock_proposed' || row.type === 'study.status_changed') {
+      events.push({
+        seq: row.seq,
+        timestamp: row.created_at,
+        event: row.type,
+        study_id: row.aggregate_id,
+        run_id: typeof p.promoted_run_id === 'string' ? p.promoted_run_id : undefined,
+        reason: typeof p.reason === 'string' ? p.reason : undefined,
+      });
+    }
+  }
+  return { events, nextSeq: rows.at(-1)!.seq };
 }
 
 export interface WakeupReadResult {
